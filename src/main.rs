@@ -35,6 +35,8 @@ mod doctor;
 #[cfg(target_os = "linux")]
 mod headless;
 mod interactive;
+#[cfg(windows)]
+mod speak;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -988,7 +990,15 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
         match command {
-            Command::Run { prompt, .. } => {
+            Command::Run {
+                prompt, text_only, ..
+            } => {
+                #[cfg(windows)]
+                if !text_only && speak::enabled() {
+                    speak::spawn(host.unwrap().control().events().await?);
+                }
+                #[cfg(not(windows))]
+                let _ = text_only;
                 interactive::run(host.unwrap().control(), prompt).await?;
             }
             Command::Bench { output, .. } => {
