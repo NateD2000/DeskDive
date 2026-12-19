@@ -12,6 +12,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError},
+        Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -88,6 +89,24 @@ pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
         .get_or_init(launcher::Launcher::discover)
         .launch(target)
         .await
+}
+
+/// The frame the user sees. GetWindowRect also covers the invisible resize
+/// borders of Windows 10 and 11, which show whatever lies behind the window.
+unsafe fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut bounds).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm == 0 && bounds.right > bounds.left && bounds.bottom > bounds.top {
+        return Some(bounds);
+    }
+    (unsafe { GetWindowRect(hwnd, &mut bounds) } != 0).then_some(bounds)
 }
 
 fn rect(raw: RECT) -> Rect {
@@ -265,13 +284,12 @@ impl Driver for Win32Desktop {
             }
             let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
             let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            let mut bounds = RECT::default();
             Ok(Some(WindowInfo {
                 editable: focused_editable(hwnd),
                 id: format!("{hwnd:p}"),
                 title: String::from_utf16_lossy(&title[..length as usize]),
                 app: window_class(hwnd),
-                bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
+                bounds: visible_window_rect(hwnd).map(rect),
             }))
         }
     }
