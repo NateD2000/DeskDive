@@ -524,7 +524,10 @@ fn recheck_pixels(before: &Observation, after: &Observation, target_roi: Option<
     }
     let (w, h) = before.frame.dimensions();
     let map = |roi| crate::frame::frame_roi(before, roi);
-    let window_bounds = before.active_window.as_ref().and_then(|window| window.bounds);
+    let window_bounds = before
+        .active_window
+        .as_ref()
+        .and_then(|window| window.bounds);
     // A top-level window's outermost pixels belong to the compositor: a thin,
     // translucent border and rounded corners show whatever lies behind the
     // window, so a repaint there is not a change to the confirmed content.
@@ -626,15 +629,20 @@ fn window_corners(interior: Rect, radius: u32) -> Vec<Rect> {
     }
     let right = interior.x + (interior.width - r) as i32;
     let bottom = interior.y + (interior.height - r) as i32;
-    [(interior.x, interior.y), (right, interior.y), (interior.x, bottom), (right, bottom)]
-        .into_iter()
-        .map(|(x, y)| Rect {
-            x,
-            y,
-            width: r,
-            height: r,
-        })
-        .collect()
+    [
+        (interior.x, interior.y),
+        (right, interior.y),
+        (interior.x, bottom),
+        (right, bottom),
+    ]
+    .into_iter()
+    .map(|(x, y)| Rect {
+        x,
+        y,
+        width: r,
+        height: r,
+    })
+    .collect()
 }
 
 fn clip_to_capture(roi: Rect, capture: Rect) -> Option<Rect> {
@@ -775,8 +783,16 @@ mod tests {
             let after = changed(&before, x, y, 7, 7);
             assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
         }
-        assert_drift(recheck_pixels(&before, &changed(&before, 24, 9, 1, 1), None));
-        assert_drift(recheck_pixels(&before, &changed(&before, 17, 16, 1, 1), None));
+        assert_drift(recheck_pixels(
+            &before,
+            &changed(&before, 24, 9, 1, 1),
+            None,
+        ));
+        assert_drift(recheck_pixels(
+            &before,
+            &changed(&before, 17, 16, 1, 1),
+            None,
+        ));
     }
 
     #[test]
@@ -812,7 +828,11 @@ mod tests {
         // ceil(8 * 1.5) - 1 = 11 pixels from the interior corner.
         let after = changed(&before, 27, 19, 1, 1);
         assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
-        assert_drift(recheck_pixels(&before, &changed(&before, 28, 20, 1, 1), None));
+        assert_drift(recheck_pixels(
+            &before,
+            &changed(&before, 28, 20, 1, 1),
+            None,
+        ));
     }
 
     #[test]
