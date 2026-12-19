@@ -524,12 +524,26 @@ fn recheck_pixels(before: &Observation, after: &Observation, target_roi: Option<
     }
     let (w, h) = before.frame.dimensions();
     let map = |roi| crate::frame::frame_roi(before, roi);
-    let window = before
-        .active_window
-        .as_ref()
-        .and_then(|window| window.bounds)
+    let window_bounds = before.active_window.as_ref().and_then(|window| window.bounds);
+    // A top-level window's outermost pixels belong to the compositor: a thin,
+    // translucent border and rounded corners show whatever lies behind the
+    // window, so a repaint there is not a change to the confirmed content.
+    let interior = window_bounds.and_then(window_interior);
+    let window = interior
         .and_then(|bounds| clip_to_capture(bounds, before.bounds))
         .and_then(map);
+    let corners: Vec<(u32, u32, u32, u32)> = interior
+        .map(|bounds| window_corners(bounds, corner_radius(before, bounds)))
+        .into_iter()
+        .flatten()
+        .filter_map(|corner| clip_to_capture(corner, before.bounds))
+        .filter_map(map)
+        .collect();
+    let in_corner = |col: u32, row: u32| {
+        corners
+            .iter()
+            .any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row))
+    };
     let target = target_roi.and_then(map);
     let (primary, extra) = match (window, target_roi, target) {
         (Some(window), None, _) => (window, None),
@@ -549,10 +563,16 @@ fn recheck_pixels(before: &Observation, after: &Observation, target_roi: Option<
                 if (0..4).all(|i| a[i].abs_diff(b[i]) <= MAX_CHANNEL_DRIFT) {
                     continue;
                 }
+                let is_primary = (x, y, width, height) == primary;
+                if is_primary && window.is_some() && in_corner(col, row) {
+                    continue;
+                }
                 // Count a changed pixel in the overlap only once.
-                if (x, y, width, height) != primary
+                if !is_primary
+                    && window.is_some()
                     && (px..px + pw).contains(&col)
                     && (py..py + ph).contains(&row)
+                    && !in_corner(col, row)
                 {
                     continue;
                 }
@@ -572,6 +592,49 @@ fn recheck_pixels(before: &Observation, after: &Observation, target_roi: Option<
     } else {
         Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
     }
+}
+
+/// Compositor border drawn over the edge of a top-level window, in physical pixels.
+const WINDOW_BORDER: u32 = 1;
+/// Largest rounded-corner radius of a top-level window, in logical pixels.
+const WINDOW_CORNER: f64 = 8.0;
+
+fn window_interior(bounds: Rect) -> Option<Rect> {
+    let inset = WINDOW_BORDER;
+    (bounds.width > 2 * inset && bounds.height > 2 * inset).then(|| Rect {
+        x: bounds.x + inset as i32,
+        y: bounds.y + inset as i32,
+        width: bounds.width - 2 * inset,
+        height: bounds.height - 2 * inset,
+    })
+}
+
+fn corner_radius(obs: &Observation, window: Rect) -> u32 {
+    let scale = obs
+        .monitors
+        .iter()
+        .find(|m| m.bounds.contains(window.x, window.y))
+        .map_or(1.0, |m| m.scale_factor);
+    // The border inset already covers one pixel of the curve.
+    ((WINDOW_CORNER * scale).ceil() as u32).saturating_sub(WINDOW_BORDER)
+}
+
+fn window_corners(interior: Rect, radius: u32) -> Vec<Rect> {
+    let r = radius.min(interior.width / 2).min(interior.height / 2);
+    if r == 0 {
+        return Vec::new();
+    }
+    let right = interior.x + (interior.width - r) as i32;
+    let bottom = interior.y + (interior.height - r) as i32;
+    [(interior.x, interior.y), (right, interior.y), (interior.x, bottom), (right, bottom)]
+        .into_iter()
+        .map(|(x, y)| Rect {
+            x,
+            y,
+            width: r,
+            height: r,
+        })
+        .collect()
 }
 
 fn clip_to_capture(roi: Rect, capture: Rect) -> Option<Rect> {
@@ -689,9 +752,67 @@ mod tests {
         let before = focused(WINDOW);
         assert_drift(recheck_pixels(
             &before,
-            &changed(&before, 20, 10, 1, 1),
+            &changed(&before, 32, 24, 1, 1),
             None,
         ));
+    }
+
+    #[test]
+    fn recheck_ignores_the_backdrop_through_the_window_border() {
+        // #149: the translucent top border showed a repaint behind the window.
+        let before = focused(WINDOW);
+        let after = changed(&before, 30, 8, 3, 1);
+        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        let after = changed(&before, 47, 20, 1, 3);
+        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+    }
+
+    #[test]
+    fn recheck_ignores_the_backdrop_in_rounded_corners_only() {
+        let before = focused(WINDOW);
+        // Corner squares of the interior (17, 9, 30, 30) with radius 7.
+        for (x, y) in [(17, 9), (40, 9), (17, 32), (40, 32)] {
+            let after = changed(&before, x, y, 7, 7);
+            assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        }
+        assert_drift(recheck_pixels(&before, &changed(&before, 24, 9, 1, 1), None));
+        assert_drift(recheck_pixels(&before, &changed(&before, 17, 16, 1, 1), None));
+    }
+
+    #[test]
+    fn recheck_still_guards_a_pinned_target_in_a_window_corner() {
+        let before = focused(WINDOW);
+        let target = Rect {
+            x: 17,
+            y: 9,
+            width: 4,
+            height: 4,
+        };
+        let after = changed(&before, 18, 10, 1, 1);
+        assert_drift(recheck_pixels(&before, &after, Some(target)));
+        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+    }
+
+    #[test]
+    fn recheck_scales_the_corner_radius_with_the_window_monitor() {
+        let mut before = focused(WINDOW);
+        let monitor = |x, scale_factor| crate::desktop::MonitorInfo {
+            id: format!("m{x}"),
+            bounds: Rect {
+                x,
+                y: 0,
+                width: 32,
+                height: 48,
+            },
+            work_area: None,
+            scale_factor,
+            primary: x == 0,
+        };
+        before.monitors = vec![monitor(0, 1.5), monitor(32, 1.0)];
+        // ceil(8 * 1.5) - 1 = 11 pixels from the interior corner.
+        let after = changed(&before, 27, 19, 1, 1);
+        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_drift(recheck_pixels(&before, &changed(&before, 28, 20, 1, 1), None));
     }
 
     #[test]
@@ -723,13 +844,17 @@ mod tests {
             width: 127,
             height: 95,
         };
-        // At half scale the window starts at (8, 8) and ends at (24, 24).
-        assert_drift(recheck_pixels(&before, &changed(&before, 8, 8, 1, 1), None));
+        // At half scale the window spans (8, 8) to (24, 24); its center counts,
+        // its compositor border does not.
         assert_drift(recheck_pixels(
             &before,
-            &changed(&before, 24, 24, 1, 1),
+            &changed(&before, 16, 16, 1, 1),
             None,
         ));
+        assert_eq!(
+            recheck_pixels(&before, &changed(&before, 8, 8, 1, 1), None),
+            Gate::Allow
+        );
         assert_eq!(
             recheck_pixels(&before, &changed(&before, 25, 24, 1, 1), None),
             Gate::Allow
