@@ -644,7 +644,7 @@ fn clip_to_capture(roi: Rect, capture: Rect) -> Option<Rect> {
     let bottom = |r: Rect| i64::from(r.y) + i64::from(r.height);
     let width = right(roi).min(right(capture)) - i64::from(x);
     let height = bottom(roi).min(bottom(capture)) - i64::from(y);
-    (width > 0 && height > 0).then(|| Rect {
+    (width > 0 && height > 0).then_some(Rect {
         x,
         y,
         width: width as u32,
