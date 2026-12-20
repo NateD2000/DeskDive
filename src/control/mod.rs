@@ -412,6 +412,7 @@ pub struct ControlConfig {
     pub trust_advice: bool,
     pub step_timeline: bool,
     pub turnover_brief: bool,
+    pub cost_meter: bool,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -459,6 +460,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             trust_advice: settings.trust_advice,
             step_timeline: settings.step_timeline,
             turnover_brief: settings.turnover_brief,
+            cost_meter: settings.cost_meter,
         }
     }
 }

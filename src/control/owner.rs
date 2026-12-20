@@ -772,9 +772,19 @@ impl Owner {
             hud_style: self.local_style,
             muted: self.muted,
         };
+        // Fork: the route line shows session spend when the cost meter is on.
+        let active_route = self
+            .runtime
+            .session_meter
+            .as_ref()
+            .filter(|_| self.config.cost_meter)
+            .map(|meter| {
+                session::spend_label(meter.known_micro_usd(), meter.has_unknown(), meter.limit())
+            });
         let panel = crate::overlay::panel::QuickPanel {
             session_state: Some(self.status.state),
             settings,
+            active_route,
             ..Default::default()
         };
         if let Some(tray) = &self.runtime.tray {
