@@ -298,8 +298,12 @@ thread_local! {
     static WATCH: OnceCell<Watch> = const { OnceCell::new() };
 }
 
-fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
-    if flags & injected != 0 || marker == MARKER {
+// Fork change: only DeskDive's own marker counts as synthetic, as on macOS
+// (upstream #182). This Surface flags every trackpad and touch click as
+// injected, which left the pill, Confirm and takeover dead. Trade-off: other
+// software's clicks now count as the user's, so they can press Confirm.
+fn source(marker: usize) -> InputSource {
+    if marker == MARKER {
         InputSource::Synthetic
     } else {
         InputSource::Physical
@@ -320,11 +324,7 @@ impl Watch {
         // Track both sources so the next hardware delta never includes a
         // preceding SendInput jump.
         let previous = self.cursor.replace(event.pt);
-        let origin = source(
-            event.flags,
-            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
-            event.dwExtraInfo,
-        );
+        let origin = source(event.dwExtraInfo);
         let kind = match message {
             WM_MOUSEMOVE => InputKind::Motion {
                 dx: f64::from(event.pt.x) - f64::from(previous.x),
@@ -374,7 +374,7 @@ impl Watch {
     }
 
     fn on_key(&self, event: &KBDLLHOOKSTRUCT) {
-        let src = source(event.flags, LLKHF_INJECTED, event.dwExtraInfo);
+        let src = source(event.dwExtraInfo);
         let pressed = event.flags & LLKHF_UP == 0;
         let escape = event.vkCode == u32::from(VK_ESCAPE);
         // Auto-repeat from one held Escape must not count as a second tap.
@@ -511,17 +511,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn injected_flags_and_own_marker_each_identify_synthetic_events() {
-        assert_eq!(source(0, LLMHF_INJECTED, MARKER), InputSource::Synthetic);
-        assert_eq!(
-            source(LLMHF_INJECTED, LLMHF_INJECTED, 0),
-            InputSource::Synthetic
-        );
-        assert_eq!(
-            source(LLKHF_INJECTED, LLKHF_INJECTED, 0),
-            InputSource::Synthetic
-        );
-        assert_eq!(source(LLKHF_UP, LLKHF_INJECTED, 0), InputSource::Physical);
+    fn only_own_marker_identifies_synthetic_events() {
+        assert_eq!(source(MARKER), InputSource::Synthetic);
+        // Injected by other software: touchpad drivers, touch promotion, remote control.
+        assert_eq!(source(0), InputSource::Physical);
+        assert_eq!(source(0xFF51_5790), InputSource::Physical);
     }
 
     #[test]
