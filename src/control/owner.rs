@@ -747,6 +747,12 @@ impl Owner {
             InputKind::Scroll { delta } => delta != 0,
         };
         if takeover && (running || self.status.state == Reviewing) {
+            // Sent before the pause so the state change ends it as one reply.
+            if self.config.turnover_brief
+                && let Some(brief) = self.turnover_brief()
+            {
+                let _ = self.events.send(SessionEvent::Text(brief));
+            }
             let _ = self.interrupt(Paused).await;
         }
     }

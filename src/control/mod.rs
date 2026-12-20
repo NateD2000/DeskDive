@@ -411,6 +411,7 @@ pub struct ControlConfig {
     pub sensitive_handback: bool,
     pub trust_advice: bool,
     pub step_timeline: bool,
+    pub turnover_brief: bool,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -457,6 +458,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             sensitive_handback: settings.sensitive_handback,
             trust_advice: settings.trust_advice,
             step_timeline: settings.step_timeline,
+            turnover_brief: settings.turnover_brief,
         }
     }
 }

@@ -595,11 +595,55 @@ impl Owner {
         }
     }
 
+    pub(super) fn turnover_brief(&self) -> Option<String> {
+        let steps = self.turn.as_ref().map_or(&[][..], |turn| &turn.steps[..]);
+        turnover(
+            steps,
+            self.active_step.is_some(),
+            self.status.state == Reviewing,
+        )
+    }
+
     pub(super) fn flush_dry_run_steps(&mut self, result: &Result<ResultMsg, ControlError>) {
         for step in std::mem::take(&mut self.dry_run_steps) {
             self.push_history_step(step, true, result);
         }
     }
+}
+
+/// Fork: a spoken watch turnover from step metadata only, never screen text.
+fn turnover(steps: &[HistoryStep], in_progress: bool, reviewing: bool) -> Option<String> {
+    use crate::telemetry::history::HistoryDisposition as D;
+    if steps.is_empty() && !in_progress && !reviewing {
+        return None;
+    }
+    let count = |want: &[D]| {
+        steps
+            .iter()
+            .filter(|s| !s.dry_run && want.contains(&s.disposition))
+            .count()
+    };
+    let plural = |n: usize| if n == 1 { "step" } else { "steps" };
+    let done = count(&[D::Executed, D::Verified, D::AppliedUnverified]);
+    let unchecked = count(&[D::AppliedUnverified]);
+    let failed = count(&[D::Failed, D::Blocked]);
+    let mut brief = String::from("\nYou have control. ");
+    match (done, unchecked) {
+        (0, _) => brief.push_str("No steps finished yet. "),
+        (n, 0) => brief.push_str(&format!("Done: {n} {}. ", plural(n))),
+        (n, u) => brief.push_str(&format!("Done: {n} {}, {u} not checked. ", plural(n))),
+    }
+    if failed > 0 {
+        brief.push_str(&format!("{failed} {} failed. ", plural(failed)));
+    }
+    if in_progress {
+        brief.push_str("One step was in progress, so check it landed. ");
+    }
+    if reviewing {
+        brief.push_str("A step was waiting for your confirmation and was cancelled. ");
+    }
+    brief.push_str("The rest of the task is on hold until you resume.");
+    Some(brief)
 }
 
 pub(super) struct Step {
@@ -723,5 +767,32 @@ fn step_disposition(
         Err(ControlError::Blocked(_)) => D::Blocked,
         Err(ControlError::Model(ModelError::Cancelled)) => D::Cancelled,
         Err(_) => D::Failed,
+    }
+}
+
+#[cfg(test)]
+mod turnover_tests {
+    use super::turnover;
+    use crate::telemetry::HistoryStep;
+
+    fn step(disposition: &str) -> HistoryStep {
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "action": "click", "descriptor": "non_spatial",
+            "display_ref": 0, "offset_ms": 0, "disposition": disposition,
+            "confirmed": false, "dry_run": false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn brief_counts_done_unchecked_and_failed_steps() {
+        assert_eq!(turnover(&[], false, false), None);
+        let steps = [step("verified"), step("applied_unverified"), step("failed")];
+        let brief = turnover(&steps, true, false).unwrap();
+        assert!(brief.contains("Done: 2 steps, 1 not checked."), "{brief}");
+        assert!(brief.contains("1 step failed."));
+        assert!(brief.contains("in progress"));
+        let review = turnover(&[], false, true).unwrap();
+        assert!(review.contains("No steps finished yet.") && review.contains("confirmation"));
     }
 }
