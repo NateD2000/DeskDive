@@ -139,6 +139,44 @@ fn listen_for_dictation(pill: HWND) {
         }
         AddClipboardFormatListener(pill);
     }
+    copilot_key(pill);
+}
+
+static PILL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Fork: the Copilot key (it sends Win+Shift+F23) opens the pill and starts
+/// voice typing, the same as the hotkey. A low-level hook takes F23 before the
+/// shell's Copilot shortcut sees it. DESKDIVE_COPILOT_KEY=0 leaves the key alone.
+fn copilot_key(pill: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_KEYBOARD_LL};
+    if std::env::var("DESKDIVE_COPILOT_KEY").as_deref() == Ok("0") {
+        return;
+    }
+    PILL.store(pill as isize, std::sync::atomic::Ordering::Relaxed);
+    // The hook runs on this (HUD) thread's message pump.
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(copilot_hook), null_mut(), 0) };
+}
+
+unsafe extern "system" fn copilot_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::VK_F23,
+        WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW},
+    };
+    let key = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
+    if code >= 0 && key.vkCode == u32::from(VK_F23) && key.flags & LLKHF_INJECTED == 0 {
+        if wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM {
+            // Without another key between Win down and up, Start would open.
+            mask_win_key();
+            let pill = PILL.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+            unsafe { PostMessageW(pill, WM_HOTKEY, 1, 0) };
+        }
+        return 1;
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wp, lp) }
+}
+
+fn mask_win_key() {
+    send_keys(&[(0xE8, false), (0xE8, true)]);
 }
 
 /// "Ctrl+Alt+K" to RegisterHotKey modifiers and virtual key. Letters, digits
@@ -236,28 +274,30 @@ fn voice_timer(hwnd: HWND, id: usize) {
 }
 
 fn press_win_h() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_LWIN,
-    };
-    let key = |vk: u16, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
     let h = u16::from(b'H');
-    let inputs = [
-        key(VK_LWIN, false),
-        key(h, false),
-        key(h, true),
-        key(VK_LWIN, true),
-    ];
+    send_keys(&[(VK_LWIN, false), (h, false), (h, true), (VK_LWIN, true)]);
+}
+
+fn send_keys(keys: &[(u16, bool)]) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    };
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, up)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+        .collect();
     unsafe {
         SendInput(
             inputs.len() as u32,
@@ -266,7 +306,6 @@ fn press_win_h() {
         )
     };
 }
-
 fn paste_into(hwnd: HWND, dictated: bool) {
     if let Some(text) = clipboard_text(hwnd) {
         let line = text.replace(['\r', '\n'], " ").trim().to_owned();

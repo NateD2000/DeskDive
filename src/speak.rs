@@ -97,7 +97,29 @@ fn say(text: &str) -> Option<Child> {
         .spawn();
     let mut child = child.ok()?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+        let _ = stdin.write_all(speakable(text).as_bytes());
     }
     Some(child)
+}
+
+/// Key combos such as "Ctrl+Alt+K" read as words ("Control Alt K"), not one blob.
+fn speakable(text: &str) -> String {
+    let mut out = text.to_owned();
+    for (from, to) in [
+        ("Ctrl+", "Control "),
+        ("Alt+", "Alt "),
+        ("Shift+", "Shift "),
+        ("Win+", "Windows "),
+        ("Cmd+", "Command "),
+    ] {
+        out = out.replace(from, to);
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn key_combos_are_spoken_as_words() {
+    assert_eq!(speakable("Press Ctrl+Alt+K now"), "Press Control Alt K now");
+    assert_eq!(speakable("Win+Shift+F23"), "Windows Shift F23");
 }
