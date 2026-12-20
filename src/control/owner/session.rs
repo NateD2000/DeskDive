@@ -611,6 +611,19 @@ impl Owner {
     }
 }
 
+/// Fork: "Spent $0.42 of $2.00" for the panel's route line.
+pub(super) fn spend_label(known_micro_usd: u64, unknown: bool, limit: Option<u64>) -> String {
+    let usd = |micro: u64| format!("${:.2}", micro as f64 / 1_000_000.0);
+    let mut label = format!("Spent {}", usd(known_micro_usd));
+    if let Some(limit) = limit {
+        label.push_str(&format!(" of {}", usd(limit)));
+    }
+    if unknown {
+        label.push_str(" + unpriced");
+    }
+    label
+}
+
 /// Fork: a spoken watch turnover from step metadata only, never screen text.
 fn turnover(steps: &[HistoryStep], in_progress: bool, reviewing: bool) -> Option<String> {
     use crate::telemetry::history::HistoryDisposition as D;
@@ -772,7 +785,16 @@ fn step_disposition(
 
 #[cfg(test)]
 mod turnover_tests {
-    use super::turnover;
+    use super::{spend_label, turnover};
+
+    #[test]
+    fn spend_label_shows_cents_cap_and_unpriced() {
+        assert_eq!(spend_label(420_000, false, None), "Spent $0.42");
+        assert_eq!(
+            spend_label(1_234_567, true, Some(2_000_000)),
+            "Spent $1.23 of $2.00 + unpriced"
+        );
+    }
     use crate::telemetry::HistoryStep;
 
     fn step(disposition: &str) -> HistoryStep {

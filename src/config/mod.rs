@@ -224,6 +224,9 @@ pub struct ControlSettings {
     /// Fork: when you take over mid-task, say what's done, what's pending and
     /// what needs you.
     pub turnover_brief: bool,
+    /// Fork: show the session's model spend in the quick panel. The cap is
+    /// max_session_micro_usd (1000000 = $1).
+    pub cost_meter: bool,
 }
 
 impl Default for ControlSettings {
@@ -248,6 +251,7 @@ impl Default for ControlSettings {
             trust_advice: false,
             step_timeline: false,
             turnover_brief: false,
+            cost_meter: false,
         }
     }
 }

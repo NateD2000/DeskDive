@@ -1051,6 +1051,24 @@ fn resolve_tariff(
             cached_in_nano: 125,
             out_nano: 10000,
         }),
+        // Fork: Anthropic list prices per token (fresh in, cache read, out).
+        // shortcut: cache writes are billed as fresh input, so a cached
+        // prompt reads slightly low; add a write rate if that matters.
+        (EnginePresetId::Anthropic, "claude-fable-5-2") => Some(Tariff::Flat {
+            fresh_in_nano: 8000,
+            cached_in_nano: 200,
+            out_nano: 40000,
+        }),
+        (EnginePresetId::Anthropic, "claude-opus-5-5") => Some(Tariff::Flat {
+            fresh_in_nano: 4000,
+            cached_in_nano: 200,
+            out_nano: 20000,
+        }),
+        (EnginePresetId::Anthropic, "claude-sonnet-5-5") => Some(Tariff::Flat {
+            fresh_in_nano: 2000,
+            cached_in_nano: 100,
+            out_nano: 10000,
+        }),
         (EnginePresetId::DeepSeek, "deepseek-chat" | "deepseek-reasoner") => Some(Tariff::Flat {
             fresh_in_nano: 300,
             cached_in_nano: 6,
