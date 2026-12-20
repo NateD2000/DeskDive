@@ -221,6 +221,9 @@ pub struct ControlSettings {
     /// Fork: save each step's before and after frame locally so
     /// `deskdive timeline` can show the run. Screens stay on this machine.
     pub step_timeline: bool,
+    /// Fork: when you take over mid-task, say what's done, what's pending and
+    /// what needs you.
+    pub turnover_brief: bool,
 }
 
 impl Default for ControlSettings {
@@ -244,6 +247,7 @@ impl Default for ControlSettings {
             sensitive_handback: true,
             trust_advice: false,
             step_timeline: false,
+            turnover_brief: false,
         }
     }
 }
