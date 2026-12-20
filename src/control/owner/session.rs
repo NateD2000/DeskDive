@@ -548,6 +548,11 @@ impl Owner {
         {
             step.location = work.location;
         }
+        if self.config.step_timeline
+            && let Some(step) = &mut self.active_step
+        {
+            step.after = work.last.as_ref().map(|obs| obs.frame.clone());
+        }
     }
 
     fn push_history_step(
@@ -558,6 +563,15 @@ impl Owner {
     ) {
         let turn = self.turn.as_mut().expect("step belongs to an active turn");
         let offset_ms = turn.started.elapsed().as_millis() as u64;
+        if step.before.is_some() || step.after.is_some() {
+            crate::telemetry::timeline::save_frames(
+                &self.status.session_id,
+                self.turn_id,
+                turn.steps.len(),
+                step.before.clone(),
+                step.after.clone(),
+            );
+        }
         let (display_ref, descriptor) = step
             .location
             .map_or((0, HistoryDescriptor::NonSpatial), |p| {
@@ -592,6 +606,9 @@ pub(super) struct Step {
     action: HistoryAction,
     pub location: Option<Location>,
     confirmed: bool,
+    /// Fork: frames for the step timeline, kept only when it is on.
+    pub before: Option<Arc<image::RgbaImage>>,
+    after: Option<Arc<image::RgbaImage>>,
 }
 
 impl Step {
@@ -619,6 +636,8 @@ impl Step {
             action,
             location: None,
             confirmed,
+            before: None,
+            after: None,
         })
     }
 }

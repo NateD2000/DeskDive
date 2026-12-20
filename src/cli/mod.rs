@@ -82,6 +82,15 @@ pub enum Command {
     /// Manage the private credentials file.
     #[command(subcommand)]
     Credential(CredentialCommand),
+    /// Open a session's step timeline: each action with its before and after
+    /// frame. Needs control.step_timeline = true.
+    Timeline {
+        /// Session id. Defaults to the latest.
+        session: Option<String>,
+        /// Write the page without opening it.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Review AI trust suggestions for apps with no app_trust rule.
     #[command(subcommand)]
     Trust(TrustCommand),

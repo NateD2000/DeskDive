@@ -218,6 +218,9 @@ pub struct ControlSettings {
     /// Fork: note apps with no app_trust rule so `deskdive trust suggest` can
     /// research them and propose a level.
     pub trust_advice: bool,
+    /// Fork: save each step's before and after frame locally so
+    /// `deskdive timeline` can show the run. Screens stay on this machine.
+    pub step_timeline: bool,
 }
 
 impl Default for ControlSettings {
@@ -240,6 +243,7 @@ impl Default for ControlSettings {
             app_trust: BTreeMap::new(),
             sensitive_handback: true,
             trust_advice: false,
+            step_timeline: false,
         }
     }
 }
