@@ -212,6 +212,9 @@ pub struct ControlSettings {
     /// match title text. Empty means off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub app_trust: BTreeMap<String, ExecutionMode>,
+    /// Fork: pause and hand control back before typing into sign-in, payment
+    /// or verification windows.
+    pub sensitive_handback: bool,
 }
 
 impl Default for ControlSettings {
@@ -232,6 +235,7 @@ impl Default for ControlSettings {
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
             app_trust: BTreeMap::new(),
+            sensitive_handback: true,
         }
     }
 }

@@ -962,6 +962,10 @@ impl Owner {
                 Ok(AdmissionDecision::Block(reason)) => {
                     self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
                 }
+                Ok(AdmissionDecision::HandBack(reason)) => {
+                    self.finish_step(reply, None, Ok(ResultMsg::Failed(reason.clone())));
+                    self.pause_with_error(reason).await;
+                }
                 Ok(AdmissionDecision::RepeatBlocked) => self.finish_step(reply, None, Ok(self.nack(
                     "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
                 ))),
@@ -1329,6 +1333,7 @@ impl Owner {
                 || self.dialogue.is_some()
                 || self.client_observation.is_some(),
             app_trust: self.config.app_trust.clone(),
+            sensitive_handback: self.config.sensitive_handback,
         };
         let mut work = self.work_for(&reply);
         self.job = Some(Box::pin(async move {

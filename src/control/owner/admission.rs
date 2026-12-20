@@ -52,8 +52,12 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
-    Review { review_id: u64 },
+    Review {
+        review_id: u64,
+    },
     Block(Reason),
+    /// Fork: pause the session so the user types this themselves.
+    HandBack(Reason),
     RepeatBlocked,
 }
 
@@ -62,6 +66,54 @@ pub(super) struct SafetyAdmission {
     pub repeated: bool,
     pub visual_context: bool,
     pub app_trust: std::sync::Arc<std::collections::BTreeMap<String, ExecutionMode>>,
+    pub sensitive_handback: bool,
+}
+
+pub(super) const HANDBACK: &str = "This looks like a sign-in, payment or verification \
+field, so DeskDive paused. Type it yourself, then resume.";
+
+/// Fork: typing into a window whose title says sign-in, payment or a one-time code.
+/// shortcut: title words only, no per-control password detection; add UI
+/// Automation IsPassword when perception lands.
+fn typing(update: &Update) -> bool {
+    keyboard_only(update) && !matches!(update, Update::Ready(Action::Wait(_)))
+        || matches!(update, Update::Block(block) if block.steps().iter().any(|step| matches!(
+            step,
+            crate::control::ActionBlockStep::TypeText { .. }
+                | crate::control::ActionBlockStep::PressKey { .. }
+        )))
+}
+
+pub(super) fn sensitive_typing(
+    update: &Update,
+    window: Option<&crate::desktop::WindowInfo>,
+) -> bool {
+    let Some(window) = window.filter(|_| typing(update)) else {
+        return false;
+    };
+    let title = window.title.to_lowercase();
+    [
+        "password",
+        "passcode",
+        "sign in",
+        "sign-in",
+        "signin",
+        "log in",
+        "login",
+        "verification",
+        "verify",
+        "2-step",
+        "two-factor",
+        "2fa",
+        "one-time",
+        "authenticat",
+        "checkout",
+        "payment",
+        "billing",
+        "credit card",
+    ]
+    .iter()
+    .any(|term| title.contains(term))
 }
 
 fn keyboard_only(update: &Update) -> bool {
@@ -125,15 +177,23 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
-        // Per-app trust needs fresh focus evidence. Without it the global mode stands.
-        let mode = if self.app_trust.is_empty() {
-            mode
-        } else {
-            let window = match risk_capture(work).await {
+        // Per-app trust needs fresh focus evidence. Without it the global mode
+        // stands. Handback alone reuses the last frame so the pill doesn't flicker.
+        let window = if !self.app_trust.is_empty() {
+            match risk_capture(work).await {
                 Ok(obs) => obs.active_window,
                 Err(ControlError::Desktop(_)) => None,
                 Err(error) => return Err(error),
-            };
+            }
+        } else {
+            work.last.as_ref().and_then(|obs| obs.active_window.clone())
+        };
+        if self.sensitive_handback && sensitive_typing(update, window.as_ref()) {
+            return Ok(AdmissionDecision::HandBack(HANDBACK.into()));
+        }
+        let mode = if self.app_trust.is_empty() {
+            mode
+        } else {
             match app_mode(&self.app_trust, window.as_ref()) {
                 // Pointer input can land outside the focused window, so only
                 // keyboard input is relaxed by the focused app.
@@ -260,6 +320,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn typing_into_sign_in_or_payment_windows_hands_back() {
+        let text = Update::Ready(Action::Text("hunter2".into()));
+        let sign_in = window("Chrome_WidgetWin_1", "Sign in - Google Accounts");
+        assert!(sensitive_typing(&text, Some(&sign_in)));
+        assert!(sensitive_typing(
+            &text,
+            Some(&window("x", "Checkout | Store"))
+        ));
+        assert!(!sensitive_typing(
+            &text,
+            Some(&window("Notepad", "Untitled"))
+        ));
+        // Clicking a sign-in page is fine; only typing hands back.
+        assert!(!sensitive_typing(
+            &Update::Ready(Action::Clear),
+            Some(&sign_in)
+        ));
+        assert!(!sensitive_typing(&text, None));
     }
 
     #[test]
