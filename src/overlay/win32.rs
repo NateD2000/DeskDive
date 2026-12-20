@@ -54,6 +54,8 @@ struct Pending {
     face: Option<FaceKind>,
     tracking: HWND,
     high_surrogate: Option<u16>,
+    /// Fork: a hotkey voice session: when it began, and the last dictated character.
+    voice: Option<(std::time::Instant, Option<std::time::Instant>)>,
 }
 
 impl Pending {
@@ -187,6 +189,84 @@ fn hotkey_specs_parse() {
     assert_eq!(hotkey("Ctrl+Hyper+K"), None);
 }
 
+const VOICE_START: usize = 7;
+const VOICE_TICK: usize = 8;
+
+/// Fork: after the hotkey opens the pill, start Windows voice typing (Win+H)
+/// into it and send the command once the words stop. DESKDIVE_VOICE_TYPING=0
+/// leaves the pill open for typing instead.
+// shortcut: "done talking" is 2 s without a new character, not the voice
+// typing panel closing; watch that panel if commands get cut off mid-pause.
+fn start_voice(hwnd: HWND) {
+    if std::env::var("DESKDIVE_VOICE_TYPING").as_deref() == Ok("0") {
+        return;
+    }
+    // The pill takes focus once the editor is shown; give that a moment.
+    unsafe { SetTimer(hwnd, VOICE_START, 400, None) };
+}
+
+fn voice_timer(hwnd: HWND, id: usize) {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let focused = unsafe { GetFocus() } == hwnd;
+    if id == VOICE_START {
+        unsafe { KillTimer(hwnd, VOICE_START) };
+        if focused {
+            press_win_h();
+            PENDING.with_borrow_mut(|s| s.voice = Some((now, None)));
+            unsafe { SetTimer(hwnd, VOICE_TICK, 250, None) };
+        }
+        return;
+    }
+    let send = PENDING.with_borrow_mut(|s| {
+        let (began, last) = s.voice?;
+        let quiet = last.is_some_and(|t| now - t >= Duration::from_secs(2));
+        let over = !focused || now - began >= Duration::from_secs(60);
+        (quiet || over).then(|| {
+            s.voice = None;
+            quiet && focused
+        })
+    });
+    if let Some(send) = send {
+        unsafe { KillTimer(hwnd, VOICE_TICK) };
+        if send {
+            emit(UiInput::Enter);
+        }
+    }
+}
+
+fn press_win_h() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_LWIN,
+    };
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let h = u16::from(b'H');
+    let inputs = [
+        key(VK_LWIN, false),
+        key(h, false),
+        key(h, true),
+        key(VK_LWIN, true),
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+}
+
 fn paste_into(hwnd: HWND, dictated: bool) {
     if let Some(text) = clipboard_text(hwnd) {
         let line = text.replace(['\r', '\n'], " ").trim().to_owned();
@@ -309,9 +389,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             paste_into(hwnd, false)
         }
         WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => paste_into(hwnd, true),
-        WM_HOTKEY if pill => emit(UiInput::Hotkey),
+        WM_HOTKEY if pill => {
+            emit(UiInput::Hotkey);
+            start_voice(hwnd);
+        }
+        WM_TIMER if pill && (wp == VOICE_START || wp == VOICE_TICK) => voice_timer(hwnd, wp),
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
-            PENDING.with_borrow_mut(|state| state.character(wp as u16));
+            PENDING.with_borrow_mut(|state| {
+                if let Some((_, last)) = &mut state.voice {
+                    *last = Some(std::time::Instant::now());
+                }
+                state.character(wp as u16)
+            });
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Redraw));
