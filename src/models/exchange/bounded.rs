@@ -147,6 +147,10 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         data: String,
         detail: &str,
     ) -> Result<(), ModelError>;
+    /// Fork (B1): a text part beside the latest screenshot. Codecs without one skip it.
+    fn attach_text(&self, _turn: &mut Vec<Value>, _text: String) -> Result<(), ModelError> {
+        Ok(())
+    }
     fn prune_images(&self, turn: &mut [Value]);
     fn answer(&self, call: &Call, result: &Value) -> Value;
     fn answers(&self, items: Vec<Value>) -> Vec<Value> {
@@ -594,11 +598,21 @@ impl<C: Codec> Brain for Client<C> {
                 let mut scene = history.scene;
                 if let Some((o, revision)) = screen.take() {
                     history.epoch.offer(&o, revision, &mut scene);
+                    let bounds = o.bounds;
                     let vision = &client.config.vision;
                     let image = media::jpeg(o.frame, vision.vision_max_edge).await?;
                     client
                         .codec
                         .attach_image(&mut turn, image, &vision.image_detail)?;
+                    if crate::uia::enabled()
+                        && let Ok(controls) = tokio::task::spawn_blocking(move || {
+                            crate::uia::foreground_controls(bounds)
+                        })
+                        .await
+                        && let Some(text) = crate::uia::describe(&controls)
+                    {
+                        client.codec.attach_text(&mut turn, text)?;
+                    }
                 }
                 client
                     .respond(&ctx, &mut history, turn, scene, &item, &events)
