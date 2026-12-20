@@ -89,6 +89,38 @@ fn emit(input: UiInput) {
     PENDING.with_borrow_mut(|s| s.inputs.push(input));
 }
 
+/// Fork: the clipboard's Unicode text, if any, capped at 4,000 characters.
+fn clipboard_text(owner: HWND) -> Option<String> {
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut text = None;
+        if !handle.is_null() {
+            let data = GlobalLock(handle) as *const u16;
+            if !data.is_null() {
+                let units = GlobalSize(handle) / 2;
+                let slice = std::slice::from_raw_parts(data, units);
+                let end = slice.iter().position(|&u| u == 0).unwrap_or(units);
+                text = Some(
+                    String::from_utf16_lossy(&slice[..end])
+                        .chars()
+                        .take(4000)
+                        .collect(),
+                );
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        text.filter(|t: &String| !t.trim().is_empty())
+    }
+}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (pill, panel) = PENDING.with_borrow(|s| (s.pill == hwnd, s.panel == hwnd));
     let accepts = |x, y| {
@@ -192,6 +224,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             emit(UiInput::CancelDrag);
         }
         WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
+        // Ctrl+V: dictation tools such as Quick Write leave their text on the clipboard.
+        WM_CHAR if wp == 0x16 && !is_own_input() && unsafe { GetFocus() } == hwnd => {
+            if let Some(text) = clipboard_text(hwnd) {
+                PENDING.with_borrow_mut(|state| {
+                    let line = text.replace(['\r', '\n'], " ");
+                    state.inputs.push(UiInput::Text(line.trim().to_owned()));
+                });
+            }
+        }
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
         }
