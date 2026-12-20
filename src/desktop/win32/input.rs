@@ -381,6 +381,11 @@ impl Watch {
         if escape && src == InputSource::Physical && self.escape_down.replace(pressed) && pressed {
             return;
         }
+        // Fork change: typing a command into DeskDive's own pill is not a
+        // takeover. Escape still counts, so Stop keeps working from the pill.
+        if !escape && unsafe { !GetPropW(GetForegroundWindow(), PILL_PROPERTY).is_null() } {
+            return;
+        }
         // Only Escape carries meaning for takeover. Don't collect typed text.
         let key = if escape { "Escape" } else { "Key" };
         self.emit(
