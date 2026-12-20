@@ -195,6 +195,70 @@ pub struct PillLayout {
     pub(super) muted: bool,
     pub(super) recording: Option<RecordingMark>,
     live_width: u32,
+    /// Shown turned 90° clockwise, docked on a left or right edge.
+    pub(super) vertical: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// A spot on a screen edge: `along` is the pill's center, 0..=1 along that edge.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PillDock {
+    pub edge: Edge,
+    pub along: f32,
+}
+
+impl PillDock {
+    /// The edge nearest the pointer, and where along it the pointer is.
+    pub fn nearest(host: Rect, (x, y): (i32, i32)) -> Self {
+        let (w, h) = (host.width.max(1) as f32, host.height.max(1) as f32);
+        let (fx, fy) = ((x - host.x) as f32 / w, (y - host.y) as f32 / h);
+        let (fx, fy) = (fx.clamp(0., 1.), fy.clamp(0., 1.));
+        // Compare physical distances so a wide screen does not favor its sides.
+        let edges = [
+            (fy * h, Edge::Top),
+            ((1. - fy) * h, Edge::Bottom),
+            (fx * w, Edge::Left),
+            ((1. - fx) * w, Edge::Right),
+        ];
+        let edge = edges
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1;
+        let along = if matches!(edge, Edge::Top | Edge::Bottom) {
+            fx
+        } else {
+            fy
+        };
+        Self { edge, along }
+    }
+}
+
+fn dock_file() -> Option<std::path::PathBuf> {
+    crate::config::default_config_dir().map(|dir| dir.join("pill-dock.json"))
+}
+
+pub fn load_pill_dock() -> Option<PillDock> {
+    let dock: PillDock = serde_json::from_slice(&std::fs::read(dock_file()?).ok()?).ok()?;
+    dock.along.is_finite().then_some(dock)
+}
+
+pub(super) fn save_pill_dock(dock: PillDock) {
+    // A lost position only means the pill starts top center next time.
+    if !cfg!(test)
+        && let Some(path) = dock_file()
+        && let Ok(bytes) = serde_json::to_vec(&dock)
+    {
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +407,7 @@ impl PillLayout {
             muted: false,
             recording: None,
             live_width: 0,
+            vertical: false,
         };
         let stop_w = (34.
             + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
@@ -439,6 +504,33 @@ impl PillLayout {
         l.bounds.x = host.x.saturating_add_unsigned(left);
         let top = options.top_offset.min(room);
         l.bounds.y = host.y.saturating_add_unsigned(top);
+        // Review cards stay where the safety layout puts them.
+        if let Some(dock) = options.dock.filter(|_| options.movable && !trusted) {
+            l.vertical =
+                *state != PillState::Editing && matches!(dock.edge, Edge::Left | Edge::Right);
+            let (ww, wh) = if l.vertical { (h, w) } else { (w, h) };
+            let margin = options.top_offset;
+            let place = |start: i32, span: u32, size: u32| {
+                let free = span.saturating_sub(size) as i64;
+                let left = (dock.along.clamp(0., 1.) * span as f32) as i64 - (size / 2) as i64;
+                start.saturating_add(left.clamp(0, free) as i32)
+            };
+            let near = |start: i32, span: u32, size: u32| {
+                start.saturating_add_unsigned(margin.min(span.saturating_sub(size)))
+            };
+            let far = |start: i32, span: u32, size: u32| {
+                start.saturating_add_unsigned(span.saturating_sub(size).saturating_sub(margin))
+            };
+            let (wx, wy) = match dock.edge {
+                Edge::Top => (place(host.x, host.width, ww), near(host.y, host.height, wh)),
+                Edge::Bottom => (place(host.x, host.width, ww), far(host.y, host.height, wh)),
+                Edge::Left => (near(host.x, host.width, ww), place(host.y, host.height, wh)),
+                Edge::Right => (far(host.x, host.width, ww), place(host.y, host.height, wh)),
+            };
+            // The unrotated face shares the window's center; see window().
+            l.bounds.x = wx + (ww / 2) as i32 - (w / 2) as i32;
+            l.bounds.y = wy + (wh / 2) as i32 - (h / 2) as i32;
+        }
         if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
             ..
@@ -459,9 +551,35 @@ impl PillLayout {
         l
     }
 
+    /// The on-screen window: the face, turned when docked on a side edge.
+    pub(super) fn window(&self) -> Rect {
+        let b = self.bounds;
+        if !self.vertical {
+            return b;
+        }
+        Rect {
+            x: b.x + (b.width / 2) as i32 - (b.height / 2) as i32,
+            y: b.y + (b.height / 2) as i32 - (b.width / 2) as i32,
+            width: b.height,
+            height: b.width,
+        }
+    }
+
+    /// A window-local pixel as a face-local pixel (inverse of the clockwise turn).
+    pub(super) fn unrotate(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        if self.vertical {
+            (y, self.bounds.height as i32 - 1 - x)
+        } else {
+            (x, y)
+        }
+    }
+
     /// Grow into the usable space to the left of Stop. Translate the local
     /// controls by exactly the same physical pixels, even at fractional DPI.
     pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
+        if self.vertical {
+            return false;
+        }
         let available = self.bounds.x.abs_diff(self.host.x) + self.bounds.width;
         let cap = ((448. * self.scale).round() as u32).min(available);
         let extra = cap.saturating_sub(self.live_width);
@@ -835,6 +953,82 @@ mod tests {
         assert_eq!(layout.bounds.y + layout.bounds.height as i32, 1080);
         assert!(layout.bounds.x >= host.x);
         assert!(layout.bounds.x + layout.bounds.width as i32 <= host.x + host.width as i32);
+    }
+
+    #[test]
+    fn dragging_picks_the_nearest_edge() {
+        let host = rect(100, 0, 1000, 500);
+        let at = |x, y| PillDock::nearest(host, (x, y));
+        assert_eq!(at(600, 10).edge, Edge::Top);
+        assert_eq!(at(600, 490).edge, Edge::Bottom);
+        assert_eq!(at(110, 250).edge, Edge::Left);
+        assert_eq!(at(1090, 250).edge, Edge::Right);
+        assert_eq!(at(350, 10).along, 0.25);
+        assert_eq!(
+            at(-50, 125),
+            PillDock {
+                edge: Edge::Left,
+                along: 0.25
+            }
+        );
+    }
+
+    #[test]
+    fn side_docks_turn_the_pill_and_keep_it_on_screen() {
+        let host = rect(0, 0, 1000, 600);
+        let docked = |edge, along, state| {
+            let mut s = scene();
+            s.pill = state;
+            PillLayout::with_options(
+                &s,
+                host,
+                HudOptions {
+                    movable: true,
+                    dock: Some(PillDock { edge, along }),
+                    ..Default::default()
+                },
+            )
+        };
+        for (edge, along) in [(Edge::Left, 0.), (Edge::Right, 1.), (Edge::Left, 0.5)] {
+            let l = docked(edge, along, PillState::Ready);
+            let (face, window) = (l.bounds, l.window());
+            assert!(l.vertical);
+            assert_eq!((window.width, window.height), (face.height, face.width));
+            assert!(
+                intersection(window, host) == Some(window),
+                "{edge:?} {window:?}"
+            );
+            let side = if edge == Edge::Left {
+                window.x
+            } else {
+                1000 - window.x - window.width as i32
+            };
+            assert_eq!(side, DEFAULT_TOP_OFFSET as i32);
+            // Window corners map onto the face's corners.
+            let h = face.height as i32;
+            let w = face.width as i32;
+            assert_eq!(l.unrotate((0, 0)), (0, h - 1));
+            assert_eq!(l.unrotate((h - 1, w - 1)), (w - 1, 0));
+        }
+        let bottom = docked(Edge::Bottom, 0.5, PillState::Ready);
+        assert!(!bottom.vertical);
+        assert_eq!(bottom.bounds.y + bottom.bounds.height as i32, 600 - 18);
+        // Typing reads left to right, so an edited pill stays level.
+        assert!(!docked(Edge::Right, 0.5, PillState::Editing).vertical);
+        // Without the switch the pill keeps its usual place.
+        let fixed = PillLayout::with_options(
+            &scene(),
+            host,
+            HudOptions {
+                dock: Some(PillDock {
+                    edge: Edge::Left,
+                    along: 0.5,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(!fixed.vertical);
+        assert_eq!(fixed.bounds.y, DEFAULT_TOP_OFFSET as i32);
     }
 
     #[test]

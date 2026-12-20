@@ -24,7 +24,7 @@ mod win32;
 mod x11;
 
 pub use fake::{FakeOverlay, NoopOverlay};
-pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
+pub use layout::{DEFAULT_TOP_OFFSET, Edge, PillDock, PillLayout, load_pill_dock};
 #[cfg(target_os = "macos")]
 pub use macos::run_with_appkit;
 pub use native::NativeOverlay;
@@ -129,6 +129,10 @@ pub struct HudOptions {
     pub skin: crate::config::SkinId,
     pub locale: crate::i18n::Locale,
     pub monitor_id: Option<String>,
+    /// Lets the user drag the pill along any screen edge.
+    pub movable: bool,
+    /// Where the user last left the pill. None keeps it top center.
+    pub dock: Option<PillDock>,
 }
 
 impl Default for HudOptions {
@@ -141,6 +145,8 @@ impl Default for HudOptions {
             skin: crate::config::SkinId::default(),
             locale: crate::i18n::Locale::default(),
             monitor_id: None,
+            movable: false,
+            dock: None,
         }
     }
 }

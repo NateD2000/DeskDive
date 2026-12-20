@@ -210,6 +210,8 @@ impl Cli {
                 .or_else(|| ui.locale.as_deref().and_then(Locale::from_tag))
                 .unwrap_or_else(Locale::detect_system),
             monitor_id: config.control.monitor_id.clone(),
+            movable: !ui.fixed_pill,
+            dock: (!ui.fixed_pill).then(overlay::load_pill_dock).flatten(),
         }
     }
 }
