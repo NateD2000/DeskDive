@@ -207,6 +207,11 @@ pub struct ControlSettings {
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_eot: Option<SpeechEotConfig>,
+    /// Fork: per-app execution mode, "standard" or "step_confirm". Keys match the
+    /// focused window's app (window class on Windows). step_confirm keys also
+    /// match title text. Empty means off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_trust: BTreeMap<String, ExecutionMode>,
 }
 
 impl Default for ControlSettings {
@@ -226,6 +231,7 @@ impl Default for ControlSettings {
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
+            app_trust: BTreeMap::new(),
         }
     }
 }
@@ -681,6 +687,14 @@ impl AppConfig {
         }
         ControlValidation::model_timeout_secs(self.control.model_timeout_secs)
             .map_err(|_| invalid("model_timeout_secs must be positive"))?;
+        if self.control.app_trust.iter().any(|(app, mode)| {
+            app.trim().is_empty()
+                || !matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm)
+        }) {
+            return Err(invalid(
+                "app_trust entries need an app name and \"standard\" or \"step_confirm\"",
+            ));
+        }
         if self
             .control
             .verify_roi

@@ -1328,6 +1328,7 @@ impl Owner {
             visual_context: self.last.is_none()
                 || self.dialogue.is_some()
                 || self.client_observation.is_some(),
+            app_trust: self.config.app_trust.clone(),
         };
         let mut work = self.work_for(&reply);
         self.job = Some(Box::pin(async move {

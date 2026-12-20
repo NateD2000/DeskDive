@@ -61,6 +61,34 @@ pub(super) struct SafetyAdmission {
     pub review_id: u64,
     pub repeated: bool,
     pub visual_context: bool,
+    pub app_trust: std::sync::Arc<std::collections::BTreeMap<String, ExecutionMode>>,
+}
+
+fn keyboard_only(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Ready(Action::Text(_) | Action::Key { .. } | Action::Wait(_))
+    )
+}
+
+/// Fork: the strictest per-app mode that matches the focused window. Rules only
+/// relax by the app name, which a web page can't set. Stricter rules also match
+/// title text, so "Chase" in a browser title confirms every step.
+pub(super) fn app_mode(
+    rules: &std::collections::BTreeMap<String, ExecutionMode>,
+    window: Option<&crate::desktop::WindowInfo>,
+) -> Option<ExecutionMode> {
+    let window = window?;
+    let app = window.app.as_deref().unwrap_or_default();
+    let title = window.title.to_lowercase();
+    rules
+        .iter()
+        .filter(|(key, mode)| {
+            key.eq_ignore_ascii_case(app)
+                || (**mode > ExecutionMode::Standard && title.contains(&key.to_lowercase()))
+        })
+        .map(|(_, mode)| *mode)
+        .max()
 }
 
 // A risk check needs fresh evidence without replacing a caller's observation.
@@ -97,6 +125,23 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
+        // Per-app trust needs fresh focus evidence. Without it the global mode stands.
+        let mode = if self.app_trust.is_empty() {
+            mode
+        } else {
+            let window = match risk_capture(work).await {
+                Ok(obs) => obs.active_window,
+                Err(ControlError::Desktop(_)) => None,
+                Err(error) => return Err(error),
+            };
+            match app_mode(&self.app_trust, window.as_ref()) {
+                // Pointer input can land outside the focused window, so only
+                // keyboard input is relaxed by the focused app.
+                Some(app) if app < mode && !keyboard_only(update) => mode,
+                Some(app) => app,
+                None => mode,
+            }
+        };
         let floor = if mode == ExecutionMode::StepConfirm {
             true
         } else if gate::single_backspace(update) {
@@ -154,5 +199,72 @@ impl super::ResolvedAction {
             bounds: frame.bounds,
             step: super::ResolvedStep::Wait(delay),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::WindowInfo;
+    use std::collections::BTreeMap;
+
+    fn window(app: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            id: "1".into(),
+            title: title.into(),
+            app: Some(app.into()),
+            editable: None,
+            bounds: None,
+        }
+    }
+
+    #[test]
+    fn app_trust_relaxes_by_app_only_and_tightens_by_title() {
+        let rules = BTreeMap::from([
+            ("Notepad".to_string(), ExecutionMode::Standard),
+            ("Chase".to_string(), ExecutionMode::StepConfirm),
+        ]);
+        let mode = |app, title| app_mode(&rules, Some(&window(app, title)));
+        assert_eq!(mode("notepad", "Untitled"), Some(ExecutionMode::Standard));
+        // A page titled "Notepad" can't relax the browser.
+        assert_eq!(mode("Chrome_WidgetWin_1", "Notepad"), None);
+        assert_eq!(
+            mode("Chrome_WidgetWin_1", "chase.com - Accounts"),
+            Some(ExecutionMode::StepConfirm)
+        );
+        // Strictest match wins.
+        assert_eq!(
+            mode("Notepad", "Chase notes"),
+            Some(ExecutionMode::StepConfirm)
+        );
+        assert_eq!(app_mode(&rules, None), None);
+    }
+
+    #[test]
+    fn app_trust_config_accepts_only_standard_or_step_confirm() {
+        use crate::config::AppConfig;
+        let ok = AppConfig::from_toml_str(
+            "version = 1\n[routing]\n[control.app_trust]\nNotepad = \"standard\"\nChase = \"step_confirm\"\n",
+        )
+        .unwrap();
+        assert_eq!(ok.control.app_trust.len(), 2);
+        assert!(
+            AppConfig::from_toml_str(
+                "version = 1\n[routing]\n[control.app_trust]\nX = \"dry_run\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            AppConfig::from_toml_str(
+                "version = 1\n[routing]\n[control.app_trust]\n\" \" = \"standard\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_keyboard_input_can_be_relaxed_by_focus() {
+        assert!(keyboard_only(&Update::Ready(Action::Text("hi".into()))));
+        assert!(!keyboard_only(&Update::Ready(Action::Clear)));
     }
 }

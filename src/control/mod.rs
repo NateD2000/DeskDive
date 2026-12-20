@@ -407,6 +407,7 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    pub app_trust: Arc<std::collections::BTreeMap<String, ExecutionMode>>,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -449,6 +450,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
+            app_trust: Arc::new(settings.app_trust.clone()),
         }
     }
 }
