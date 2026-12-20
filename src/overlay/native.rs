@@ -76,6 +76,8 @@ pub(super) enum UiInput {
     Escape,
     FocusLost,
     Redraw,
+    /// Fork: the global open-the-pill hotkey.
+    Hotkey,
 }
 
 #[derive(Clone)]
@@ -1664,6 +1666,7 @@ impl<S: Surfaces> Hud<S> {
                     redraw |= self.drag_pill(&input, (x, y), &state, now);
                 }
                 UiInput::CancelDrag => self.pill_drag = None,
+                UiInput::Hotkey => self.emit(OverlayEvent::BeginEdit)?,
                 UiInput::Escape | UiInput::FocusLost if self.chrome.open => {
                     self.chrome.close();
                     repaint = true;

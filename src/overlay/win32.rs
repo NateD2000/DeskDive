@@ -121,6 +121,34 @@ fn clipboard_text(owner: HWND) -> Option<String> {
         text.filter(|t: &String| !t.trim().is_empty())
     }
 }
+/// Fork: Ctrl+Alt+D opens the pill for a command (DESKDIVE_HOTKEY=0 turns it
+/// off), and text a dictation tool leaves on the clipboard while the pill is
+/// open is typed in. Failures (hotkey taken) leave the pill as it was.
+fn listen_for_dictation(pill: HWND) {
+    use windows_sys::Win32::{
+        System::DataExchange::AddClipboardFormatListener,
+        UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey},
+    };
+    unsafe {
+        if std::env::var("DESKDIVE_HOTKEY").as_deref() != Ok("0") {
+            RegisterHotKey(
+                pill,
+                1,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(b'D'),
+            );
+        }
+        AddClipboardFormatListener(pill);
+    }
+}
+
+fn paste_into(hwnd: HWND) {
+    if let Some(text) = clipboard_text(hwnd) {
+        let line = text.replace(['\r', '\n'], " ");
+        emit(UiInput::Text(line.trim().to_owned()));
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (pill, panel) = PENDING.with_borrow(|s| (s.pill == hwnd, s.panel == hwnd));
     let accepts = |x, y| {
@@ -226,13 +254,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
         // Ctrl+V: dictation tools such as Quick Write leave their text on the clipboard.
         WM_CHAR if wp == 0x16 && !is_own_input() && unsafe { GetFocus() } == hwnd => {
-            if let Some(text) = clipboard_text(hwnd) {
-                PENDING.with_borrow_mut(|state| {
-                    let line = text.replace(['\r', '\n'], " ");
-                    state.inputs.push(UiInput::Text(line.trim().to_owned()));
-                });
-            }
+            paste_into(hwnd)
         }
+        WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => paste_into(hwnd),
+        WM_HOTKEY if pill => emit(UiInput::Hotkey),
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
         }
@@ -467,6 +492,7 @@ impl Windows {
             s.pill = pill.hwnd;
             s.panel = panel.hwnd;
         });
+        listen_for_dictation(pill.hwnd);
         Ok(Self {
             wake: Arc::new(Mutex::new(canvas.hwnd as isize)),
             canvas,
