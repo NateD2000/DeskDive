@@ -413,6 +413,7 @@ pub struct ControlConfig {
     pub step_timeline: bool,
     pub turnover_brief: bool,
     pub cost_meter: bool,
+    pub escalate_model: Option<String>,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -461,6 +462,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             step_timeline: settings.step_timeline,
             turnover_brief: settings.turnover_brief,
             cost_meter: settings.cost_meter,
+            escalate_model: settings.escalate_model.clone(),
         }
     }
 }

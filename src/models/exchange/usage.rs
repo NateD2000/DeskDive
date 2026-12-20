@@ -76,7 +76,10 @@ impl Billing {
 
     pub(in crate::models) fn settle(&self, usage: &Usage) {
         if let Some(a) = &self.0 {
-            a.meter.settle(&a.route, usage);
+            match escalated(&a.route) {
+                Some(route) => a.meter.settle(&route, usage),
+                None => a.meter.settle(&a.route, usage),
+            };
         }
     }
 
@@ -119,6 +122,19 @@ impl Billing {
             }
         }
     }
+}
+
+/// Fork: an escalated brain request is priced and logged as the stronger model.
+pub(in crate::models) fn escalated(route: &ResolvedRoute) -> Option<ResolvedRoute> {
+    let model = crate::escalation::model().filter(|_| route.role == CapabilityRole::Brain)?;
+    let mut route = route.clone();
+    route.tariff = crate::models::catalog::resolve_tariff(
+        route.engine,
+        Some(model.as_str()),
+        route.disclosure,
+    );
+    route.model = Some(model);
+    Some(route)
 }
 
 pub(in crate::models) fn gemini_usage(usage: &Value) -> Value {

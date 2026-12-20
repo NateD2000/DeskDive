@@ -89,6 +89,7 @@ impl Owner {
         }
         self.review_ctrl = false;
         self.status.state = Reviewing;
+        self.escalate_if(crate::escalation::should_escalate(0, true));
         self.status.review_id = Some(review_id);
         let original_bounds = if reply.caller.is_some() {
             self.client_observation.as_ref().or(self.last.as_ref())
