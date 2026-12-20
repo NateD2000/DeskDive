@@ -597,7 +597,8 @@ impl Records {
     }
 }
 
-#[cfg(test)]
+// Windows ARM64 uses native-tls, so the rustls trust tests don't apply there.
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod ca_trust;
 
 #[cfg(test)]
