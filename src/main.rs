@@ -9,23 +9,26 @@ use deskdive::{
     audio, bench,
     cli::{
         Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
-        dispatch_credentials, dispatch_management, dispatch_provider, dispatch_session,
-        dispatch_uplink, ipc_output, machine_error, print_result,
+        dispatch_credentials, dispatch_management, dispatch_provider, dispatch_record,
+        dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output, machine_error,
+        print_result_localized,
     },
     config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
     daemon::{
         DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, default_ipc_endpoint,
-        spawn_ipc_server,
+        spawn_ipc_server, watch::Watcher,
     },
     desktop::{self, DesktopBackend},
     host::{HostError, IpcHost},
+    i18n::{I18nCatalog, Locale, MsgKey},
     mcp,
     models::{
-        BrainPlan, Catalog, ModelBundle, ModelError, RoutePlan, SessionMeter,
+        BrainPlan, Catalog, DecisionPlan, ModelBundle, ModelError, RoutePlan, SessionMeter,
         routing::RoutingConfig,
     },
     overlay::{self, Overlay},
+    recording,
     telemetry::JsonlLedger,
     tui,
 };
@@ -104,7 +107,7 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
     } else {
         deskdive::config::legacy::normalize_v03(&cli_routes(cli)?)?
     };
-    if text_only {
+    if text_only || matches!(cli.command, Some(Command::Bench { .. })) {
         config.routing.speech = deskdive::config::RoleRoute::Named("disabled".into());
     }
     Ok(config)
@@ -209,10 +212,15 @@ fn bind_runtime(
     app: &AppConfig,
     store: &EnvFileStore,
     ledger: Arc<JsonlLedger>,
-) -> Result<(ModelBundle, ControlRuntime), ModelError> {
+) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
     let plan = RoutePlan::resolve(app, &Catalog::builtin())?;
     let meter = SessionMeter::new(app.control.max_session_micro_usd);
-    let models = plan.bind(app, store, Some(meter.clone()))?;
+    meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
+        ledger.clone(),
+    ));
+    let mut models = plan.bind(app, store, Some(meter.clone()))?;
+    models.speech =
+        deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
     let (provider, model, tariff) = match &plan.brain {
         BrainPlan::Remote(route) => (
             route.engine.as_str(),
@@ -229,7 +237,7 @@ fn bind_runtime(
         telemetry: Some((ledger, sanitized_id(provider), sanitized_id(model))),
         ..Default::default()
     };
-    Ok((models, runtime))
+    Ok((models, runtime, plan.decide))
 }
 
 struct DesktopRuntime {
@@ -277,7 +285,7 @@ async fn launch(
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
-    let (models, runtime) = bind_runtime(&app, &store, ledger.clone())?;
+    let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
         Command::Run { headless, .. } => *headless,
@@ -288,32 +296,52 @@ async fn launch(
     } else {
         overlay::platform_overlay_with_options(hud.clone())?
     };
-    let audio = if (resident
-        || matches!(
+    let (audio, recording) = if resident || matches!(command, Command::Run { .. }) {
+        let audio_tap = audio::AudioTap::new();
+        let audio = if !matches!(
             command,
             Command::Run {
-                text_only: false,
+                text_only: true,
                 ..
             }
-        ))
-        && (models.capabilities.speech_input || models.capabilities.brain_audio_output)
-    {
-        match audio::platform_audio() {
-            Ok(audio) => Some(audio),
-            Err(e) if resident => {
-                tracing::warn!("Daemon audio unavailable: {e}");
-                None
+        ) && (models.capabilities.speech_input
+            || models.capabilities.brain_audio_output)
+        {
+            match audio::platform_audio_with_tap(Some(audio_tap.clone())) {
+                Ok(audio) => Some(audio),
+                Err(e) if resident => {
+                    tracing::warn!("Daemon audio unavailable: {e}");
+                    None
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
-        }
+        } else {
+            None
+        };
+        let recording = recording::RecordingController::new(
+            app.recording.clone(),
+            app.control.monitor_id.clone(),
+            Some(audio_tap),
+        );
+        (audio, Some(recording))
     } else {
-        None
+        (None, None)
     };
+    let watcher = (resident && app.watch.enabled).then(|| {
+        Watcher::new(
+            &app,
+            decision,
+            runtime.session_meter.clone().expect("bound session meter"),
+            models.decider.clone(),
+            desktop.clone(),
+            overlay.clone(),
+        )
+    });
     let control = ControlHandle::start_with_runtime(
         control::ControlConfig::from(&app),
         desktop.clone(),
         overlay.clone(),
-        audio,
+        audio.clone(),
         models.clone(),
         runtime,
     )
@@ -323,7 +351,7 @@ async fn launch(
     if !resident {
         app.uplinks.clear();
     }
-    let server = DaemonServer::new_with_options(
+    let mut server = DaemonServer::new_with_options(
         control,
         overlay,
         config_path,
@@ -334,6 +362,15 @@ async fn launch(
         claim,
         resident.then(|| desktop.clone()),
     )?;
+    if let Some(recording) = recording {
+        server = server.with_recording(recording);
+    }
+    if let Some(watcher) = watcher {
+        server = server.with_watcher(watcher);
+    }
+    if let Some(audio) = audio {
+        server = server.with_voice_device(audio);
+    }
     Ok(DesktopRuntime {
         desktop,
         models,
@@ -359,14 +396,37 @@ fn read_daemon_logs() -> io::Result<Vec<String>> {
     Ok(lines.into_iter().collect())
 }
 
+// Forward only CLI overrides. The process that owns the HUD reads its own
+// config and detects its own locale when the user omitted an option.
+fn hud_override_args(cli: &Cli) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(locale) = cli.locale {
+        args.extend(["--locale".into(), locale.tag().into()]);
+    }
+    for (flag, value) in [
+        ("--hud-anchor", serde_json::to_value(cli.hud_anchor)),
+        ("--hud-style", serde_json::to_value(cli.hud_style)),
+    ] {
+        if let Ok(serde_json::Value::String(value)) = value {
+            args.extend([flag.into(), value]);
+        }
+    }
+    if let Some(skin) = &cli.skin {
+        // Skin IDs can start with a dash. Keep the value attached to its flag.
+        args.push(format!("--skin={}", skin.as_str()));
+    }
+    if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
+        args.extend(["--hud-top-offset".into(), cli.hud_top_offset.to_string()]);
+    }
+    if let Some(scale) = cli.hud_scale {
+        args.extend(["--hud-scale".into(), scale.to_string()]);
+    }
+    args
+}
+
 struct LocalDaemonProcess {
     config: Option<PathBuf>,
-    locale: Option<deskdive::i18n::Locale>,
-    hud_anchor: Option<deskdive::config::HudAnchor>,
-    hud_style: Option<deskdive::config::HudStyle>,
-    skin: Option<deskdive::config::SkinId>,
-    hud_top_offset: u32,
-    hud_scale: Option<f32>,
+    hud_args: Vec<String>,
     #[cfg(target_os = "linux")]
     session: Option<deskdive::session::Session>,
     hud: overlay::HudOptions,
@@ -378,12 +438,7 @@ impl LocalDaemonProcess {
     fn from_cli(cli: &Cli, app: AppConfig, config_path: PathBuf) -> Self {
         Self {
             config: cli.config.clone(),
-            locale: cli.locale,
-            hud_anchor: cli.hud_anchor,
-            hud_style: cli.hud_style,
-            skin: cli.skin.clone(),
-            hud_top_offset: cli.hud_top_offset,
-            hud_scale: cli.hud_scale,
+            hud_args: hud_override_args(cli),
             #[cfg(target_os = "linux")]
             session: cli.session,
             hud: cli.hud_options(&app),
@@ -453,30 +508,7 @@ impl DaemonProcess for LocalDaemonProcess {
         if let Some(cfg) = &self.config {
             cmd.args(["--config"]).arg(cfg);
         }
-        if let Some(locale) = self.locale {
-            cmd.args(["--locale", locale.tag()]);
-        }
-        if let Some(anchor) = self.hud_anchor
-            && let Ok(v) = serde_json::to_value(anchor)
-            && let Some(s) = v.as_str()
-        {
-            cmd.args(["--hud-anchor", s]);
-        }
-        if let Some(style) = self.hud_style
-            && let Ok(v) = serde_json::to_value(style)
-            && let Some(s) = v.as_str()
-        {
-            cmd.args(["--hud-style", s]);
-        }
-        if let Some(skin) = &self.skin {
-            cmd.args(["--skin", skin.as_str()]);
-        }
-        if self.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
-            cmd.args(["--hud-top-offset", &self.hud_top_offset.to_string()]);
-        }
-        if let Some(scale) = self.hud_scale {
-            cmd.args(["--hud-scale", &scale.to_string()]);
-        }
+        cmd.args(&self.hud_args);
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
             cmd.args(["--session", session.id()]);
@@ -763,6 +795,44 @@ impl std::fmt::Display for ExitCodeError {
 
 impl std::error::Error for ExitCodeError {}
 
+// IPC and onboarding commands must keep working without a readable configuration.
+fn output_locale(cli: &Cli) -> Locale {
+    if cli.json {
+        return Locale::En;
+    }
+    cli.locale.unwrap_or_else(|| {
+        management_app_config(cli)
+            .map(|(_, app)| cli.hud_options(&app).locale)
+            .unwrap_or_else(|_| Locale::detect_system())
+    })
+}
+
+fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
+    if cli.json {
+        let value = serde_json::json!({"ok":false, "error":code, "detail":message});
+        print_result_localized(&value, true, Locale::En)?;
+    } else {
+        let key = match code {
+            "no_ffmpeg" => MsgKey::RecNoFfmpeg,
+            "clean_unsupported" => MsgKey::RecCleanUnsupported,
+            "disk_full" => MsgKey::RecDiskFull,
+            "not_active" => MsgKey::RecOff,
+            "already_active" => MsgKey::CliBlocked,
+            "permission_denied" => MsgKey::TuiPermissionDenied,
+            "unavailable" => MsgKey::RecUnavailable,
+            _ => MsgKey::RecNoticeFailed,
+        };
+        eprintln!(
+            "{} ({code})",
+            I18nCatalog::new(output_locale(cli)).text(key)
+        );
+    }
+    Err(Box::new(ExitCodeError {
+        code: ipc_error_exit(code),
+        announce: false,
+    }))
+}
+
 async fn execute(mut cli: Cli) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     let requested_session = cli.session.map(|s| match s {
@@ -786,11 +856,11 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     if let Some(Command::Register { overwrite }) = &cli.command {
         let path = deskdive::desktop::kwin::register_current(*overwrite)?;
-        if cli.json {
-            print_result(&serde_json::json!({"registered":path}), true)?;
-        } else {
-            println!("Registered KWin desktop entry at {}", path.display());
-        }
+        print_result_localized(
+            &serde_json::json!({"registered":path}),
+            cli.json,
+            output_locale(&cli),
+        )?;
         return Ok(());
     }
     // These commands must work before onboarding and never start a desktop.
@@ -801,10 +871,15 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                     .ok_or("Home directory unavailable")?
                     .join("env"),
             );
-            print_result(&dispatch_credentials(&store, action)?, cli.json)?;
+            print_result_localized(
+                &dispatch_credentials(&store, action)?,
+                cli.json,
+                output_locale(&cli),
+            )?;
             return Ok(());
         }
         Some(Command::Config(action)) => {
+            let hud_locale = output_locale(&cli);
             let path = cli.config.map_or_else(default_toml_path, Ok)?;
             let value = dispatch_config(&path, action)?;
             if !cli.json
@@ -812,13 +887,18 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             {
                 print!("{diff}");
             } else {
-                print_result(&value, cli.json)?;
+                print_result_localized(&value, cli.json, hud_locale)?;
             }
             return Ok(());
         }
         Some(Command::Provider(action)) => {
+            let hud_locale = output_locale(&cli);
             let path = cli.config.map_or_else(default_toml_path, Ok)?;
-            print_result(&dispatch_provider(&path, action).await?, cli.json)?;
+            print_result_localized(
+                &dispatch_provider(&path, action).await?,
+                cli.json,
+                hud_locale,
+            )?;
             return Ok(());
         }
         command => cli.command = command,
@@ -837,40 +917,39 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         return tui::run_with_session(&config_path, hud, requested_session, &ipc, &ledger).await;
     }
     match cli.command {
-        Some(Command::Daemon(DaemonCommand::Status)) => {
-            let ipc = LocalIpcClient::connect_default();
-            let value = ipc_output(ipc.request(IpcRequest::Status).await).map_err(|code| {
-                ExitCodeError {
-                    code,
-                    announce: true,
-                }
-            })?;
-            print_result(&value, cli.json)?;
-            return Ok(());
-        }
-        Some(Command::Daemon(DaemonCommand::Stop)) => {
-            let ipc = LocalIpcClient::connect_default();
-            let value = ipc_output(ipc.request(IpcRequest::Shutdown).await).map_err(|code| {
-                ExitCodeError {
-                    code,
-                    announce: true,
-                }
-            })?;
-            print_result(&value, cli.json)?;
-            return Ok(());
-        }
         Some(Command::Daemon(DaemonCommand::Logs)) => {
             let logs = read_daemon_logs().map_err(|_| ExitCodeError {
                 code: ExitStatusCode::Runtime,
                 announce: true,
             })?;
-            print_result(&serde_json::json!({"logs": logs}), cli.json)?;
+            print_result_localized(
+                &serde_json::json!({"logs": logs}),
+                cli.json,
+                output_locale(&cli),
+            )?;
             return Ok(());
         }
-        Some(Command::Session(_)) | Some(Command::Uplink { .. }) => {
+        Some(
+            Command::Daemon(DaemonCommand::Status | DaemonCommand::Stop)
+            | Command::Session(_)
+            | Command::Uplink { .. }
+            | Command::Record { .. },
+        ) => {
             let ipc = LocalIpcClient::connect_default();
             let result = match cli.command.take() {
+                Some(Command::Daemon(DaemonCommand::Status)) => {
+                    ipc.request(IpcRequest::Status).await
+                }
+                Some(Command::Daemon(DaemonCommand::Stop)) => {
+                    ipc.request(IpcRequest::Shutdown).await
+                }
                 Some(Command::Session(action)) => dispatch_session(&ipc, action).await,
+                Some(Command::Record { action }) => match dispatch_record(&ipc, action).await {
+                    Ok(IpcResponse::Error { code, message }) => {
+                        return record_error(&cli, &code, &message);
+                    }
+                    reply => reply,
+                },
                 Some(Command::Uplink { action }) => {
                     dispatch_uplink(&ipc, action.unwrap_or_default()).await
                 }
@@ -880,7 +959,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 code,
                 announce: true,
             })?;
-            print_result(&value, cli.json)?;
+            print_result_localized(&value, cli.json, output_locale(&cli))?;
             return Ok(());
         }
         _ => {}
@@ -903,6 +982,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         let memory_store = MemoryStore::new(&config_root, &app.memory.profile)?;
         let ipc = LocalIpcClient::connect_default();
         let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
+        let hud_locale = process.hud.locale;
         if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run))) {
             match process.run_until_signal().await {
                 Ok(Some(code)) => {
@@ -912,7 +992,11 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                     }));
                 }
                 Ok(None) => {
-                    print_result(&serde_json::json!({"state":"stopped"}), cli.json)?;
+                    print_result_localized(
+                        &serde_json::json!({"state":"stopped"}),
+                        cli.json,
+                        hud_locale,
+                    )?;
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -920,14 +1004,14 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
         match dispatch_management(&mut cli, &app, &ipc, &process, &ledger, &memory_store).await {
             Ok(Some(value)) => {
-                print_result(&value, cli.json)?;
+                print_result_localized(&value, cli.json, hud_locale)?;
                 return Ok(());
             }
             Ok(None) => {}
             Err(err) => {
                 let announce = err.json.is_none();
                 if let Some(json) = err.json {
-                    print_result(&json, true)?;
+                    print_result_localized(&json, true, hud_locale)?;
                     eprintln!("{}", machine_error(err.code));
                 } else if !cli.json
                     && let Some(detail) = err.detail
@@ -981,6 +1065,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         );
     }
     let hud = cli.hud_options(&app);
+    let hud_locale = hud.locale;
     let DesktopRuntime {
         server,
         models,
@@ -1014,7 +1099,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                     io::copy(&mut report, &mut stdout)?;
                     writeln!(stdout)?;
                 } else {
-                    println!("Saved benchmark reports to {}", output.display());
+                    print_result_localized(&serde_json::json!({"path":output}), false, hud_locale)?;
                 }
             }
             Command::Mcp { .. } => {
@@ -1118,21 +1203,10 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         {
             command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
         }
-        if let Some(file) = cli.config {
+        if let Some(file) = &cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
         }
-        if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
-            command.extend([
-                PathBuf::from("--hud-top-offset"),
-                PathBuf::from(cli.hud_top_offset.to_string()),
-            ]);
-        }
-        if let Some(scale) = cli.hud_scale {
-            command.extend([
-                PathBuf::from("--hud-scale"),
-                PathBuf::from(scale.to_string()),
-            ]);
-        }
+        command.extend(hud_override_args(&cli).into_iter().map(PathBuf::from));
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?
         }}}});
@@ -1418,7 +1492,7 @@ mod tests {
         )
         .unwrap();
         let ledger = Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap());
-        let (_, runtime) = bind_runtime(&app, &store, ledger).unwrap();
+        let (_, runtime, _) = bind_runtime(&app, &store, ledger).unwrap();
         let price = runtime.pricing.unwrap()(Usage {
             input_tokens: 1000,
             ..Default::default()

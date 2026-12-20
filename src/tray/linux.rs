@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures::{TryStreamExt, stream::BoxStream};
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -9,14 +9,17 @@ use zbus::{
 };
 
 use super::{PanelAction, QuickPanel, TrayAvailability, TrayHost};
+use crate::i18n::{I18nCatalog, MsgKey};
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
+const MENU_PATH: &str = "/Menu";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const DBUS: &str = "org.freedesktop.DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 type IconPixmap = Vec<(i32, i32, Vec<u8>)>;
+type MenuEntry = (i32, &'static str, PanelAction);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
@@ -24,17 +27,34 @@ struct Snapshot {
     tooltip: String,
     status: &'static str,
     replay: Option<PanelAction>,
+    menu: Vec<MenuEntry>,
 }
 
 impl From<&QuickPanel> for Snapshot {
     fn from(panel: &QuickPanel) -> Self {
         let pending = panel.permission_pending
             || panel.session_state == Some(crate::control::SessionState::Reviewing);
+        let catalog = I18nCatalog::new(panel.settings.locale);
+        let mut menu = vec![(
+            1,
+            catalog.text(MsgKey::PanelTitle),
+            PanelAction::TogglePanel,
+        )];
+        if let Some((label, action)) = panel.recording_action() {
+            // A click on an old menu must never turn Start into Stop or vice versa.
+            let id = if action == PanelAction::StartRecording {
+                2
+            } else {
+                3
+            };
+            menu.push((id, label, action));
+        }
         Self {
             title: format!("DeskDive · {}", panel.status_label()),
             tooltip: panel.tray_tooltip(),
             status: if pending { "NeedsAttention" } else { "Active" },
             replay: panel.replay_action(),
+            menu,
         }
     }
 }
@@ -104,7 +124,7 @@ impl Item {
     }
     #[zbus(property)]
     fn menu(&self) -> ObjectPath<'static> {
-        ObjectPath::from_static_str("/NO_DBUSMENU").unwrap()
+        ObjectPath::from_static_str(MENU_PATH).unwrap()
     }
     #[zbus(property)]
     fn tool_tip(&self) -> (&str, IconPixmap, &str, &str) {
@@ -118,11 +138,71 @@ impl Item {
     async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 }
 
+// Shells that read the SNI Menu property use this flat menu. Activate and
+// ContextMenu still open the same quick controls on other hosts.
+struct Menu {
+    entries: Vec<MenuEntry>,
+    revision: u32,
+    clicks: broadcast::Sender<PanelAction>,
+}
+
+type Properties = HashMap<&'static str, Variant<'static>>;
+type Node = (i32, Properties, Vec<Variant<'static>>);
+
+#[zbus::interface(name = "com.canonical.dbusmenu")]
+impl Menu {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        3
+    }
+
+    fn get_layout(&self, parent: i32, depth: i32, _names: Vec<String>) -> (u32, Node) {
+        let mut children = Vec::new();
+        for &(id, label, _) in &self.entries {
+            let node: Node = (id, HashMap::from([("label", Variant::from(label))]), vec![]);
+            if parent == id {
+                return (self.revision, node);
+            }
+            if parent == 0 && depth != 0 {
+                children.push(Variant::from(node));
+            }
+        }
+        let root = HashMap::from([("children-display", Variant::from("submenu"))]);
+        (self.revision, (0, root, children))
+    }
+
+    fn about_to_show(&self, _id: i32) -> bool {
+        false
+    }
+
+    fn event(&self, id: i32, event: &str, _data: Variant<'_>, _time: u32) {
+        if event == "clicked"
+            && let Some((_, _, action)) = self.entries.iter().find(|e| e.0 == id)
+        {
+            let _ = self.clicks.send(action.clone());
+        }
+    }
+
+    #[zbus(signal)]
+    async fn layout_updated(
+        emitter: &SignalEmitter<'_>,
+        revision: u32,
+        parent: i32,
+    ) -> zbus::Result<()>;
+}
+
 async fn refresh(bus: &Connection, current: Snapshot, registered: bool) -> zbus::Result<()> {
     let item = bus.object_server().interface::<_, Item>(ITEM_PATH).await?;
     let emitter = item.signal_emitter();
     let mut state = item.get_mut().await;
     let old = std::mem::replace(&mut state.current, current);
+    if old.menu != state.current.menu {
+        let menu = bus.object_server().interface::<_, Menu>(MENU_PATH).await?;
+        let mut contents = menu.get_mut().await;
+        contents.entries.clone_from(&state.current.menu);
+        contents.revision = contents.revision.wrapping_add(1);
+        Menu::layout_updated(menu.signal_emitter(), contents.revision, 0).await?;
+    }
     let title = old.title != state.current.title;
     if title || registered {
         state.title_changed(emitter).await?;
@@ -261,11 +341,20 @@ fn start_on(builder: Builder<'static>) -> Arc<dyn TrayHost> {
                 return;
             };
             runtime.block_on(async {
+                let initial = updates.borrow().clone();
+                let builder = builder.serve_at(
+                    MENU_PATH,
+                    Menu {
+                        entries: initial.menu.clone(),
+                        revision: 1,
+                        clicks: clicks.clone(),
+                    },
+                );
                 let builder = builder.serve_at(
                     ITEM_PATH,
                     Item {
                         icon: helmet(),
-                        current: updates.borrow().clone(),
+                        current: initial,
                         clicks,
                     },
                 );
@@ -544,7 +633,7 @@ mod tests {
             <&ObjectPath>::try_from(&properties["Menu"])
                 .unwrap()
                 .as_str(),
-            "/NO_DBUSMENU"
+            "/Menu"
         );
         assert_eq!(
             properties["ToolTip"].value_signature().to_string(),
@@ -656,6 +745,57 @@ mod tests {
             timeout(LIMIT, actions.next()).await.unwrap(),
             panel.replay_action()
         );
+        use crate::recording::RecordingState;
+        type Node = (
+            i32,
+            std::collections::HashMap<String, zbus::OwnedVariant>,
+            Vec<zbus::OwnedVariant>,
+        );
+        for (state, expected) in [
+            (RecordingState::Idle, Some(PanelAction::StartRecording)),
+            (RecordingState::Recording, Some(PanelAction::StopRecording)),
+            (RecordingState::Unavailable, None),
+        ] {
+            if state != RecordingState::Idle {
+                panel.recording.state = state;
+                tray.update(panel.clone()).unwrap();
+                timeout(LIMIT, signals.try_next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+            let reply = bus
+                .call_method(
+                    Some(service),
+                    "/Menu",
+                    Some("com.canonical.dbusmenu"),
+                    "GetLayout",
+                    &(0_i32, -1_i32, Vec::<String>::new()),
+                )
+                .await
+                .unwrap();
+            let (_, (_, _, children)): (u32, Node) = reply.body().deserialize().unwrap();
+            assert_eq!(children.len(), 1 + usize::from(expected.is_some()));
+            if expected.is_some() {
+                let (id, properties, _) =
+                    Node::try_from(children.into_iter().last().unwrap()).unwrap();
+                assert_eq!(
+                    <&str>::try_from(&properties["label"]).unwrap(),
+                    panel.recording_action().unwrap().0
+                );
+                bus.call_method(
+                    Some(service),
+                    "/Menu",
+                    Some("com.canonical.dbusmenu"),
+                    "Event",
+                    &(id, "clicked", Variant::from(0_i32), 0_u32),
+                )
+                .await
+                .unwrap();
+                assert_eq!(timeout(LIMIT, actions.next()).await.unwrap(), expected);
+            }
+        }
     }
 
     async fn set_host(bus: &Connection, host: &watch::Sender<bool>, present: bool) {

@@ -19,13 +19,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Apply PR size labels and tiered design-alignment check
+      - name: Apply PR size labels and two-track consolidation check
         uses: actions/github-script@v7
         with:
           script: |
             const { owner, repo } = context.repo;
             const sizeLabels = ['size/XS', 'size/S', 'size/M', 'size/L'];
-            const ALIGNMENT_LABEL = 'needs-design-alignment';
+            const ALIGNMENT_LABEL = 'queued-for-consolidation';
+            const LEGACY_ALIGNMENT_LABEL = 'needs-design-alignment';
             const MARKER = '<!-- deskdive-pr-gate -->';
             const MIN_PR_NUMBER = 156;
             const MAINTAINER_ASSOCS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -101,13 +102,13 @@ jobs:
                     }
                     if (
                       files.some((f) =>
-                        /^(src\/(desktop\/(mod|driver)\.rs$|overlay\/mod\.rs$|audio\/mod\.rs$|models\/mod\.rs$|mcp\/mod\.rs$|session\.rs$|control\/(gate\.rs$|owner\.rs$|owner\/))|\.github\/workflows\/)/.test(
+                        /^(src\/(desktop\/(mod|driver)\.rs$|overlay\/mod\.rs$|audio\/mod\.rs$|models\/mod\.rs$|mcp\.rs$|session\.rs$|control\/(gate\.rs$|owner\.rs$|owner\/))|\.github\/workflows\/)/.test(
                           f.filename
                         )
                       )
                     ) {
                       reasons.push(
-                        'touches core trait, safety-gate, session, or CI workflow files'
+                        'touches core trait, safety-gate, session, MCP, or CI workflow files'
                       );
                     }
                   }
@@ -151,10 +152,20 @@ jobs:
                   const needsAlignment =
                     !waivedByMaintainer && reasons.length > 0 && !hasAcceptedIssue;
 
-                  if (needsAlignment && !existingLabels.has(ALIGNMENT_LABEL)) {
-                    labelsToAdd.add(ALIGNMENT_LABEL);
-                  } else if (!needsAlignment && existingLabels.has(ALIGNMENT_LABEL)) {
-                    labelsToRemove.add(ALIGNMENT_LABEL);
+                  if (needsAlignment) {
+                    if (!existingLabels.has(ALIGNMENT_LABEL)) {
+                      labelsToAdd.add(ALIGNMENT_LABEL);
+                    }
+                    if (existingLabels.has(LEGACY_ALIGNMENT_LABEL)) {
+                      labelsToRemove.add(LEGACY_ALIGNMENT_LABEL);
+                    }
+                  } else {
+                    if (existingLabels.has(ALIGNMENT_LABEL)) {
+                      labelsToRemove.add(ALIGNMENT_LABEL);
+                    }
+                    if (existingLabels.has(LEGACY_ALIGNMENT_LABEL)) {
+                      labelsToRemove.add(LEGACY_ALIGNMENT_LABEL);
+                    }
                   }
 
                   const comments = await github.paginate(github.rest.issues.listComments, {
@@ -193,10 +204,10 @@ jobs:
                         MARKER,
                         `This PR was labeled \`${ALIGNMENT_LABEL}\` because it ${reasons.join('; ')}.`,
                         '',
-                        'For new backends, core trait or safety-gate changes, dependency updates, or large diffs (`size/L`), DeskDive asks for design alignment in an Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) before full review so scope stays lean and avoids rework.',
+                        'DeskDive merges small focused PRs directly, while larger or core-area proposals are queued by default for batch architectural consolidation in an upcoming release so contributors do not need to rebase repeatedly. Credit is preserved via `Co-authored-by` trailers, linked issues/PRs, and release notes when work is absorbed.',
                         '',
                         '- If this implements an `accepted` Issue, link it in the PR description (for example `Fixes #123`) and this label clears automatically on the next run.',
-                        '- If this is a focused fix that happened to touch a shared file, leave a brief note on scope and a maintainer can add `accepted` to proceed.',
+                        '- If this is a focused fix that happened to touch a shared file, leave a brief note on scope in your own words and a maintainer can add `accepted` to proceed.',
                       ].join('\n');
 
                       if (existingComment) {
@@ -220,7 +231,7 @@ jobs:
                   } else if (existingComment) {
                     const passBody = [
                       MARKER,
-                      'Design alignment check passed. Maintainers review PRs in batches prioritized by milestone and impact.',
+                      'Consolidation gate cleared. Maintainers review PRs in batches prioritized by milestone and impact.',
                     ].join('\n');
                     if (existingComment.body !== passBody) {
                       await github.rest.issues.updateComment({

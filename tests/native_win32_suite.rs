@@ -53,6 +53,107 @@ fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_scaling() {
+    use deskdive::desktop::{
+        CaptureRequest, DesktopBackend, FakeDesktop, InputKind, MonitorInfo, MouseButton,
+        NormPoint, Primitive,
+    };
+    use futures::{StreamExt, poll};
+    use tokio_util::sync::CancellationToken;
+
+    let d = FakeDesktop::with_monitors(vec![
+        MonitorInfo {
+            id: "main".into(),
+            bounds: rect(0, 0, 192, 108),
+            scale_factor: 1.0,
+            primary: true,
+            work_area: None,
+        },
+        MonitorInfo {
+            id: "left".into(),
+            bounds: rect(-256, -36, 256, 144),
+            scale_factor: 1.5,
+            primary: false,
+            work_area: None,
+        },
+    ])
+    .unwrap();
+    let desk = d.observe(Default::default()).await.unwrap().bounds;
+    assert_eq!(desk, rect(-256, -36, 448, 144));
+    let decode = |v, origin, extent| {
+        let absolute = win32_plan::absolute(v, origin, extent).unwrap();
+        origin + ((absolute as u32 * extent) >> 16) as i32
+    };
+    let mut cursor = (desk.x, desk.y);
+    let mut events = d.events();
+    let start = NormPoint { x: 0., y: 0. };
+    let center = NormPoint { x: 0.5, y: 0.5 };
+    let end = NormPoint { x: 1., y: 1. };
+    let button = MouseButton::Left;
+    for (id, first, mid, last) in [
+        ("left", (-256, -36), (-128, 36), (-1, 107)),
+        ("main", (0, 0), (96, 54), (191, 107)),
+    ] {
+        let crop = d
+            .observe(CaptureRequest {
+                monitor_id: Some(id.into()),
+                max_size: Some((48, 27)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(crop.frame.dimensions(), (48, 27));
+        // Replay the shared driver's physical motions through the Win32 16-bit
+        // virtual desktop axis. Check the pointer at each press, release and wheel.
+        for (action, expected) in [
+            (Primitive::Move { point: center }, vec![mid]),
+            (
+                Primitive::Click {
+                    point: end,
+                    button,
+                    count: 1,
+                },
+                vec![last, last],
+            ),
+            (
+                Primitive::Drag {
+                    from: start,
+                    to: center,
+                    button,
+                },
+                vec![first, mid],
+            ),
+            (
+                Primitive::Scroll {
+                    target: end,
+                    delta: 1,
+                },
+                vec![last],
+            ),
+        ] {
+            let moving = matches!(action, Primitive::Move { .. });
+            d.apply(crop.observation_id, action, CancellationToken::new())
+                .await
+                .unwrap();
+            let mut actual = Vec::new();
+            while let std::task::Poll::Ready(Some(event)) = poll!(events.next()) {
+                match event.unwrap().kind {
+                    InputKind::Motion { dx, dy } => {
+                        cursor.0 = decode(cursor.0 + dx as i32, desk.x, desk.width);
+                        cursor.1 = decode(cursor.1 + dy as i32, desk.y, desk.height);
+                    }
+                    InputKind::Button { .. } | InputKind::Scroll { .. } => actual.push(cursor),
+                    _ => unreachable!(),
+                }
+            }
+            if moving {
+                actual.push(cursor);
+            }
+            assert_eq!(actual, expected, "{id}");
+        }
+    }
+}
+
 #[test]
 fn dirty_union_clips_before_merging_and_upload_skips_gaps() {
     let damage = [
@@ -118,6 +219,28 @@ fn explorer_restart_republishes_registration_and_menu_uses_latest_locale() {
     assert_eq!(win32::replay_label(&panel), Some(("回放上次轨迹", id, 42)));
     panel.permission_pending = true;
     assert!(win32::replay_label(&panel).is_none());
+}
+
+#[test]
+fn tray_recording_entry_tracks_the_acknowledged_snapshot() {
+    use deskdive::recording::RecordingState::*;
+    use overlay::PanelAction::*;
+    let mut panel = overlay::panel::QuickPanel::default();
+    panel.settings.locale = i18n::Locale::Ru;
+    let catalog = i18n::I18nCatalog::new(panel.settings.locale);
+    for (state, label, action) in [
+        (Idle, i18n::MsgKey::RecStart, StartRecording),
+        (Failed, i18n::MsgKey::RecStart, StartRecording),
+        (Recording, i18n::MsgKey::RecStop, StopRecording),
+        (ProtectedPaused, i18n::MsgKey::RecStop, StopRecording),
+    ] {
+        panel.recording.state = state;
+        let items = win32::menu_items(&panel);
+        assert_eq!(items.last(), Some(&(catalog.text(label), action)));
+        assert_eq!(items.len(), 4);
+    }
+    panel.recording.state = Unavailable;
+    assert_eq!(win32::menu_items(&panel).len(), 3);
 }
 
 #[test]

@@ -7,11 +7,13 @@ use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
 
 use super::*;
 use crate::{
+    daemon::{WatchState, WatchStatus},
     i18n::measure::measure_width,
     overlay::{
         OverlayError,
         render::{draw_buffer, face, fill, rounded, stroke},
     },
+    recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
 
 const INK: Color = Color::rgb(244, 241, 234);
@@ -19,6 +21,59 @@ const SECONDARY: Color = Color::rgb(194, 191, 184);
 const VERMILION: Color = Color::rgb(217, 78, 40);
 const ACTION_INK: Color = Color::rgb(255, 182, 156);
 const PAUSE: Color = Color::rgb(255, 211, 148);
+
+impl WatchStatus {
+    pub(crate) fn ui_state(&self) -> Option<MsgKey> {
+        Some(match self.state {
+            WatchState::Idle if self == &Self::default() => return None,
+            WatchState::Idle => MsgKey::WatchIdle,
+            WatchState::Watching => MsgKey::WatchActive,
+            WatchState::Matched => MsgKey::WatchMatched,
+            WatchState::LocalOnly => MsgKey::WatchLocalOnly,
+            WatchState::Unavailable => MsgKey::WatchUnavailable,
+        })
+    }
+}
+
+// The popover and console share status semantics, including the ASCII catalog.
+impl RecordingStatus {
+    pub(crate) fn ui_status(&self, text: impl Fn(MsgKey) -> &'static str) -> String {
+        if self.is_active() {
+            text(MsgKey::RecActive).replace("{elapsed}", &self.formatted_elapsed())
+        } else if self.state == RecordingState::Unavailable {
+            text(MsgKey::RecUnavailable).into()
+        } else {
+            text(MsgKey::RecOff).into()
+        }
+    }
+
+    pub(crate) fn ui_notice(&self) -> Option<MsgKey> {
+        use MsgKey::*;
+        match self.error_code {
+            Some(RecordingErrorCode::DiskFull) => Some(RecDiskFull),
+            Some(RecordingErrorCode::NoFfmpeg) => Some(RecNoFfmpeg),
+            Some(RecordingErrorCode::CleanUnsupported) => Some(RecCleanUnsupported),
+            _ if self.state == RecordingState::ProtectedPaused => Some(RecProtectedPaused),
+            Some(_) => Some(RecNoticeFailed),
+            None if self.state == RecordingState::Failed => Some(RecNoticeFailed),
+            None => None,
+        }
+    }
+}
+
+impl QuickPanel {
+    /// Bind the label and the explicit action to the same menu snapshot.
+    pub fn recording_action(&self) -> Option<(&'static str, PanelAction)> {
+        let catalog = I18nCatalog::new(self.settings.locale);
+        if self.recording.is_active() {
+            Some((catalog.text(MsgKey::RecStop), PanelAction::StopRecording))
+        } else if self.recording.state == RecordingState::Unavailable {
+            None
+        } else {
+            Some((catalog.text(MsgKey::RecStart), PanelAction::StartRecording))
+        }
+    }
+}
 
 pub fn render(
     panel: &QuickPanel,
@@ -188,8 +243,21 @@ impl Sheet<'_> {
         }
         let top = center - jobs.height / 2.;
         self.text(jobs, x, top, SECONDARY);
-        let route = self.label(panel.route(), Type::Route, right - 38.);
         self.y = 18. + height;
+        let mut room = right - 38.;
+        if let Some(key) = panel.watch.ui_state() {
+            // Share the existing route baseline, keeping both runs single-line.
+            let state = self.locale.text(key);
+            let full = format!("{} · {state}", self.locale.text(MsgKey::WatchRow));
+            let max = room * 0.7;
+            let mut watch = self.label(&full, Type::Hint, room);
+            if watch.width > max || watch.height > 20. {
+                watch = self.label(state, Type::Route, max);
+            }
+            room -= watch.width + 12.;
+            self.text(watch, 38. + room + 12., self.y, SECONDARY);
+        }
+        let route = self.label(panel.route(), Type::Route, room);
         let bottom = self.y + route.height;
         self.text(route, 38., self.y, SECONDARY);
         self.y = bottom + 8.;
@@ -234,8 +302,10 @@ impl Sheet<'_> {
     }
 
     fn divider(&mut self) {
-        self.add([24., self.y + 8., self.right - 32., 1.], Content::Divider);
-        self.y += 16.;
+        // Reuse 12 LU of padding per group for the 36 LU recording row.
+        // Keep every hit at full height and the nominal sheet at 336 × 424.
+        self.add([24., self.y + 2., self.right - 32., 1.], Content::Divider);
+        self.y += 4.;
     }
 
     fn row(
@@ -376,6 +446,13 @@ impl Sheet<'_> {
         };
         let reason = replay.is_none().then(|| l.text(reason));
         self.row(l.text(MsgKey::BtnReplay), reason, replay, false, None);
+        self.row(
+            l.text(MsgKey::RecRow),
+            Some(&model.recording.ui_status(|key| l.text(key))),
+            model.recording_action().map(|(_, action)| Action(action)),
+            false,
+            model.recording.ui_notice().map(|key| l.text(key)),
+        );
         self.divider();
         self.row(
             l.text(MsgKey::PanelLanguage),

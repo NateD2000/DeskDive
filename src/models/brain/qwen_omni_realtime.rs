@@ -93,6 +93,7 @@ impl DashScopeRealtime {
             wire,
             motor,
             true,
+            profile.vision_max_edge,
         ))
     }
 }

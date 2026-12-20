@@ -114,6 +114,8 @@ impl Windows {
                 self.usable = Some((id, area));
             }
         }
+        // The shadow lives on the Canvas. Do not upload it ahead of the
+        // corresponding Pill while the compositor configures a new layout.
         let mut mapped = true;
         for plane in self
             .canvases
@@ -122,17 +124,32 @@ impl Windows {
             .chain(&mut self.panel)
         {
             if self.visible {
-                plane.show(&self.shell, self.usable.as_ref().map(|(_, r)| *r))?;
-                mapped &= plane.mapped();
+                mapped &= plane.prepare(&self.shell, self.usable.as_ref().map(|(_, r)| *r));
             } else {
                 plane.hide();
+            }
+        }
+        if self.visible {
+            for plane in self
+                .canvases
+                .iter_mut()
+                .chain(&mut self.face)
+                .chain(&mut self.panel)
+            {
+                plane.show(&self.shell, mapped)?;
+                mapped &= plane.mapped();
             }
         }
         self.display.conn.flush().map_err(backend)?;
         Ok(mapped)
     }
 
-    fn stage_canvas(&mut self, image: &Pixmap, workspace: Rect) -> ResultOf<()> {
+    fn stage_canvas(
+        &mut self,
+        image: &Pixmap,
+        workspace: Rect,
+        damage: Option<&[Rect]>,
+    ) -> ResultOf<()> {
         if self.canvases.is_empty() {
             for screen in &self.screens {
                 self.canvases.push(Plane::new(
@@ -144,7 +161,7 @@ impl Windows {
             }
         }
         for (plane, screen) in self.canvases.iter_mut().zip(&self.screens) {
-            plane.update(&self.shell, image, workspace, screen.bounds)?;
+            plane.update(&self.shell, image, workspace, screen.bounds, damage)?;
         }
         self.canvas_reset = false;
         Ok(())
@@ -260,7 +277,7 @@ impl Surfaces for Windows {
 
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
         if let Some(image) = update.canvas {
-            self.stage_canvas(image, update.workspace)?;
+            self.stage_canvas(image, update.workspace, update.damage)?;
         }
         let screen = self
             .screens
@@ -286,18 +303,18 @@ impl Surfaces for Windows {
                 &self.shell,
                 screen,
                 role,
-                (update.pill, update.pill_bounds),
+                (update.pill, update.pill_bounds, update.pill_damage),
                 mask,
                 update.pill_dirty,
             )?;
         }
-        if let Some(panel) = update.panel {
+        if let Some((image, bounds)) = update.panel {
             Plane::stage(
                 &mut self.panel,
                 &self.shell,
                 screen,
                 Role::Panel,
-                panel,
+                (image, bounds, None),
                 update.panel_input,
                 update.panel_dirty,
             )?;
@@ -317,6 +334,10 @@ impl Surfaces for Windows {
             self.set_visible(true)?;
         }
         Ok(())
+    }
+
+    fn supports_partial_canvas_updates(&self) -> bool {
+        true
     }
 
     fn supports_transient_canvas(&self) -> bool {

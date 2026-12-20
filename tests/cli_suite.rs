@@ -15,6 +15,10 @@ fn help_describes_all_four_commands_and_their_options() {
         ),
         (vec!["doctor", "--help"], vec!["--config", "--json"]),
         (
+            vec!["record", "--help"],
+            vec!["start", "stop", "status", "--json"],
+        ),
+        (
             vec!["bench", "--help"],
             vec!["--config", "--output", "--json"],
         ),
@@ -94,6 +98,40 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
         }}}})
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn printed_mcp_config_preserves_explicit_hud_overrides() {
+    use clap::Parser;
+    use deskdive::{
+        cli::Cli,
+        config::{HudAnchor, HudStyle},
+        i18n::Locale,
+    };
+
+    let output = Command::new(BIN)
+        .args(["--locale", "zh-CN", "--hud-anchor", "bottom-right", "mcp"])
+        .args(["--hud-style", "tray-only", "--skin=-my-skin"])
+        .args(["--hud-scale", "1.25", "--print-config"])
+        .env_remove("DESKDIVE_SESSION")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command: Vec<String> =
+        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+
+    // Parse the generated argv just as the host will, including a dash-prefixed skin ID.
+    let cli = Cli::try_parse_from(command).unwrap();
+    assert_eq!(cli.locale, Some(Locale::ZhCn));
+    assert_eq!(cli.hud_anchor, Some(HudAnchor::BottomRight));
+    assert_eq!(cli.hud_style, Some(HudStyle::TrayOnly));
+    assert_eq!(cli.skin.unwrap().as_str(), "-my-skin");
+    assert_eq!(cli.hud_scale, Some(1.25));
 }
 
 #[test]
@@ -228,7 +266,7 @@ endpoint = "http://{}/v1/private-path"
     )
     .unwrap();
     let output = Command::new(BIN)
-        .args(["doctor", "--config"])
+        .args(["doctor", "--locale", "en", "--config"])
         .arg(&config)
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -304,6 +342,81 @@ endpoint = "http://{}/v1/private-path"
     }
     for value in ["file-sentinel", "shell-sentinel", "private-path"] {
         assert!(!all_report.contains(value));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
+    use deskdive::i18n::{I18nCatalog, Locale, MsgKey::*};
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("offline.toml");
+    let run = |args: &[&str]| {
+        let output = Command::new(BIN)
+            .args(["doctor", "--config"])
+            .arg(&file)
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for locale in [Locale::ZhCn, Locale::Ru] {
+        std::fs::write(
+            &file,
+            format!("version=1\n[routing]\n[ui]\nlocale='{}'\n", locale.tag()),
+        )
+        .unwrap();
+        let catalog = I18nCatalog::new(locale);
+        let human = run(&[]);
+        for key in [
+            DoctorTitle,
+            DoctorCheckDisplay,
+            DoctorCheckRecording,
+            DoctorDetailMissing,
+            DoctorStatusOk,
+            DoctorStatusMissing,
+        ] {
+            assert!(human.contains(catalog.text(key)), "{human}");
+        }
+        assert!(
+            human.contains(
+                &catalog
+                    .text(DoctorFixPrefix)
+                    .replace("{fix}", "xvfb-run -a deskdive doctor")
+            )
+        );
+        assert!(run(&["--auth"]).contains(catalog.text(DoctorCheckRealtimeAuth)));
+
+        let json = run(&["--json"]);
+        assert_eq!(json, run(&["--locale", "en", "--json"]));
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(check(&report, "DISPLAY")["ok"], false);
+        let recording = check(&report, "Screen recording");
+        assert_eq!(recording["ok"], true);
+        assert!(recording["fix"].is_null());
+        assert!(!recording["detail"].as_str().unwrap().is_empty());
+        assert_eq!(recording.as_object().unwrap().len(), 4);
+        let auth = run(&["--auth", "--json"]);
+        assert_eq!(auth, run(&["--locale", "en", "--auth", "--json"]));
+        let auth: serde_json::Value = serde_json::from_str(&auth).unwrap();
+        assert_eq!(auth["status"], "issues");
+        assert_eq!(
+            auth["checks"],
+            serde_json::json!([{
+                "name":"realtime_auth", "detail":"No realtime route selected",
+                "ok":false, "fix":"Select a realtime provider"
+            }])
+        );
+        assert_eq!(
+            auth["next_steps"],
+            serde_json::json!(["Select a realtime provider"])
+        );
     }
 }
 
@@ -1457,12 +1570,29 @@ fn bench_writes_real_capture_reports_and_only_runs_gui_when_requested() {
         };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("reports");
+        let config = dir.path().join("bench.toml");
+        std::fs::write(
+            &config,
+            r#"
+version = 1
+[routing]
+speech = "voice"
+[providers.voice]
+kind = "openai-transcribe"
+model = "whisper-1"
+api_key_env = "DESKDIVE_MISSING_BENCH_KEY"
+"#,
+        )
+        .unwrap();
         let _competing_owner = (!gui).then(|| {
             deskdive::control::DesktopClaim::try_acquire(&dir.path().join(".config/deskdive/run"))
                 .unwrap()
         });
         command
             .env("HOME", dir.path())
+            .env_remove("DESKDIVE_MISSING_BENCH_KEY")
+            .arg("--config")
+            .arg(config)
             .args(["bench", "--json", "--output"])
             .arg(&out);
         if gui {
@@ -1870,6 +2000,243 @@ fn printed_hud_options_preserve_session_and_config_without_a_display() {
     );
 }
 
+#[cfg(unix)]
+async fn ipc_command(
+    noun: &str,
+    args: &[&str],
+    expected: deskdive::daemon::IpcRequest,
+    reply: deskdive::daemon::IpcResponse,
+) -> std::process::Output {
+    use deskdive::daemon::{IPC_PROTOCOL_VERSION, ipc::IpcWireRequest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let run = home.path().join(".config/deskdive/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let listener = tokio::net::UnixListener::bind(run.join("deskdive.sock")).unwrap();
+    let mut command = tokio::process::Command::new(BIN);
+    command.env("HOME", home.path()).arg(noun).args(args);
+    let serve = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
+        stream.read_exact(&mut bytes).await.unwrap();
+        let wire: IpcWireRequest = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(wire.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(wire.request, expected);
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        stream.write_u32(bytes.len() as u32).await.unwrap();
+        stream.write_all(&bytes).await.unwrap();
+    };
+    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(command.output(), serve)
+    })
+    .await
+    .unwrap();
+    output.unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uplink_steer_timeout_reports_uncertain_delivery() {
+    use deskdive::daemon::{IpcRequest, IpcResponse, JobRef};
+    let job_ref = JobRef(uuid::Uuid::new_v4());
+    let output = ipc_command(
+        "uplink",
+        &["steer", &job_ref.0.to_string(), "pause"],
+        IpcRequest::UplinkSteer {
+            job_ref,
+            text: "pause".into(),
+        },
+        IpcResponse::Error {
+            code: "steer_timeout".into(),
+            message: "Steering timed out. Delivery unknown. Check job progress before retrying."
+                .into(),
+        },
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("Delivery unknown. Check job progress before retrying."),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uplink_wire_preserves_cursors_and_delivery_in_json_and_translates_human_results() {
+    use deskdive::{
+        daemon::{
+            IpcRequest, IpcResponse, JobRef, SteerDelivery, SteerReceipt, UplinkProgressEntry,
+            UplinkProgressPage,
+        },
+        i18n::{I18nCatalog, Locale, MsgKey},
+    };
+    let job_ref = JobRef(uuid::Uuid::new_v4());
+    let id = job_ref.0.to_string();
+    let locale = I18nCatalog::new(Locale::Ru);
+    for (delivery, key, value) in [
+        (SteerDelivery::Queued, MsgKey::UplinkSteerQueued, "queued"),
+        (
+            SteerDelivery::Forwarded,
+            MsgKey::UplinkSteerForwarded,
+            "forwarded",
+        ),
+    ] {
+        let expected = IpcRequest::UplinkSteer {
+            job_ref,
+            text: "try again".into(),
+        };
+        let reply = IpcResponse::Steered(SteerReceipt { job_ref, delivery });
+        let mut args = vec!["steer", &id, "try again", "--locale", "ru"];
+        let output = ipc_command("uplink", &args, expected.clone(), reply.clone()).await;
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(locale.text(key)));
+        args.push("--json");
+        let output = ipc_command("uplink", &args, expected, reply).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::json!({"steered":{"job_ref":id,"delivery":value}})
+        );
+    }
+    let page = UplinkProgressPage {
+        job_ref,
+        entries: vec![UplinkProgressEntry {
+            seq: 8,
+            timestamp_ms: 42,
+            message: "testing\nnow".into(),
+        }],
+        next_cursor: 8,
+        finished: false,
+    };
+    let output = ipc_command(
+        "uplink",
+        &[
+            "progress", &id, "--after", "7", "--limit", "1", "--locale", "ru", "--json",
+        ],
+        IpcRequest::UplinkProgress {
+            job_ref,
+            after_seq: 7,
+            limit: Some(1),
+        },
+        IpcResponse::UplinkProgress(page.clone()),
+    )
+    .await;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"uplink_progress": page})
+    );
+    let output = ipc_command(
+        "uplink",
+        &["progress", &id, "--locale", "ru"],
+        IpcRequest::UplinkProgress {
+            job_ref,
+            after_seq: 0,
+            limit: None,
+        },
+        IpcResponse::UplinkProgress(page),
+    )
+    .await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(locale.text(MsgKey::UplinkProgress)) && text.contains("testing now"));
+    assert!(!text.contains("next_cursor") && !text.contains("job_ref"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn record_commands_share_the_ipc_contract_and_localize_only_human_output() {
+    use deskdive::{
+        daemon::{IpcRequest, IpcResponse},
+        i18n::{I18nCatalog, Locale, MsgKey::*},
+        recording::{RecordingState, RecordingStatus},
+    };
+    let status = RecordingStatus {
+        state: RecordingState::Recording,
+        elapsed_secs: Some(17),
+        output_dir: Some("/tmp/movies".into()),
+        last_file: Some("last.mp4".into()),
+        has_audio: true,
+        ..Default::default()
+    };
+    for (verb, request) in [
+        ("start", IpcRequest::RecordStart),
+        ("status", IpcRequest::RecordStatus),
+        ("stop", IpcRequest::RecordStop),
+    ] {
+        let reply = IpcResponse::Recording(status.clone());
+        let output = ipc_command(
+            "record",
+            &[verb, "--json", "--locale", "ru"],
+            request,
+            reply,
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::json!({"recording":status})
+        );
+    }
+    for locale in [Locale::ZhCn, Locale::Ru] {
+        let output = ipc_command(
+            "record",
+            &["status", "--locale", locale.tag()],
+            IpcRequest::RecordStatus,
+            IpcResponse::Recording(status.clone()),
+        )
+        .await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let catalog = I18nCatalog::new(locale);
+        assert_eq!(text.lines().next(), Some(catalog.text(CliLabelRecording)));
+        for key in [
+            CliLabelRecording,
+            CliLabelState,
+            CliLabelElapsed,
+            CliLabelFile,
+            CliLabelDirectory,
+            CliLabelYes,
+            CliLabelNo,
+        ] {
+            assert!(text.contains(catalog.text(key)), "{text}");
+        }
+        assert!(
+            text.contains("last.mp4")
+                && !text.contains("last_file")
+                && !text.contains("elapsed_secs")
+        );
+    }
+    let error = IpcResponse::Error {
+        code: "no_ffmpeg".into(),
+        message: "ffmpeg".into(),
+    };
+    let output = ipc_command(
+        "record",
+        &["start", "--locale", "ru"],
+        IpcRequest::RecordStart,
+        error.clone(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(I18nCatalog::new(Locale::Ru).text(RecNoFfmpeg))
+    );
+    let output = ipc_command(
+        "record",
+        &["start", "--locale", "zh-CN", "--json"],
+        IpcRequest::RecordStart,
+        error,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"ok":false,"error":"no_ffmpeg","detail":"ffmpeg"})
+    );
+}
+
 mod terminal_contracts {
     use clap::{CommandFactory, Parser};
     use deskdive::{
@@ -1894,9 +2261,14 @@ mod terminal_contracts {
             "session pause",
             "session resume",
             "session stop",
+            "record start",
+            "record stop",
+            "record status",
             "uplink",
             "uplink prompt codex hello",
             "uplink cancel 00000000-0000-0000-0000-000000000000",
+            "uplink steer 00000000-0000-0000-0000-000000000000 hello",
+            "uplink progress 00000000-0000-0000-0000-000000000000 --after 3 --limit 10",
             "usage",
             "history",
             "self-check",
@@ -2073,6 +2445,80 @@ mod terminal_contracts {
         }
     }
     #[tokio::test]
+    async fn steer_never_replays_a_timed_out_mutation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Slow(AtomicUsize);
+        impl DaemonIpc for Slow {
+            fn request(
+                &self,
+                req: IpcRequest,
+            ) -> futures::future::BoxFuture<'_, io::Result<IpcResponse>> {
+                assert!(matches!(req, IpcRequest::UplinkSteer { .. }));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(io::ErrorKind::TimedOut.into()) })
+            }
+        }
+        let ipc = Slow(AtomicUsize::new(0));
+        let result = dispatch_uplink(
+            &ipc,
+            UplinkCommand::Steer {
+                job_ref: uuid::Uuid::new_v4(),
+                text: "one change".into(),
+            },
+        )
+        .await;
+        assert_eq!(ipc_output(result), Err(ExitStatusCode::Unavailable));
+        assert_eq!(ipc.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn recording_dispatch_and_exit_codes() {
+        use ExitStatusCode::{Blocked, Runtime, Unavailable};
+        use deskdive::recording::{RecordingError, RecordingErrorCode::*};
+        let ipc = Recorder::default();
+        for action in [
+            RecordCommand::Start,
+            RecordCommand::Status,
+            RecordCommand::Stop,
+        ] {
+            dispatch_record(&ipc, action).await.unwrap();
+        }
+        assert_eq!(
+            *ipc.0.lock().unwrap(),
+            [
+                IpcRequest::RecordStart,
+                IpcRequest::RecordStatus,
+                IpcRequest::RecordStop
+            ]
+        );
+        for (kind, code, exit) in [
+            (NoFfmpeg, "no_ffmpeg", Unavailable),
+            (CleanUnsupported, "clean_unsupported", Unavailable),
+            (
+                deskdive::recording::RecordingErrorCode::Unavailable,
+                "unavailable",
+                Unavailable,
+            ),
+            (DiskFull, "disk_full", Blocked),
+            (AlreadyActive, "already_active", Blocked),
+            (NotActive, "not_active", Blocked),
+            (PermissionDenied, "permission_denied", Blocked),
+            (EncoderFailed, "encoder_failed", Runtime),
+            (IoError, "io_error", Runtime),
+        ] {
+            let response = IpcResponse::from(RecordingError::new(kind, "test"));
+            assert_eq!(
+                response,
+                IpcResponse::Error {
+                    code: code.into(),
+                    message: "test".into()
+                }
+            );
+            assert_eq!(ipc_output(Ok(response)), Err(exit));
+        }
+    }
+
+    #[tokio::test]
     async fn injected_dispatch() {
         let ipc = Recorder::default();
         let temp = tempfile::tempdir().unwrap();
@@ -2186,7 +2632,7 @@ mod terminal_contracts {
             ipc.0
                 .lock()
                 .unwrap()
-                .ends_with(&[IpcRequest::Status, IpcRequest::Shutdown])
+                .ends_with(&[IpcRequest::StatusCurrent, IpcRequest::Shutdown])
         );
     }
 }
@@ -2387,6 +2833,13 @@ fn standalone_mcp_discovers_tools_without_model_keys_and_sigint_exits_130() {
         .unwrap();
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(reply["result"]["tools"].as_array().unwrap().len() >= 6);
+    assert!(
+        reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| !tool["name"].as_str().unwrap().contains("record"))
+    );
     assert!(
         Command::new("kill")
             .args(["-INT", &child.id().to_string()])

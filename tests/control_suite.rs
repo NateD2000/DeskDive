@@ -2493,6 +2493,24 @@ async fn idle_speech_wins_over_simultaneous_brain_completion() {
     assert_eq!(io.brains.lock().unwrap().len(), 2);
 }
 
+fn passthrough_speech() -> Arc<dyn deskdive::models::Speech> {
+    deskdive::models::speech::build(
+        &ProfileConfig {
+            adapter: "passthrough".into(),
+            model: None,
+            endpoint: None,
+            api_key_env: None,
+            thinking: None,
+            reasoning_effort: None,
+            cache: None,
+            timeout_secs: None,
+            vision_max_edge: None,
+        },
+        None,
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadline() {
     let expired = Ctx {
@@ -2506,19 +2524,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
         cancellation_token: tokio_util::sync::CancellationToken::new(),
     };
     let cancel = expired.cancellation_token.clone();
-    let pass = deskdive::models::speech::build(
-        &ProfileConfig {
-            adapter: "passthrough".into(),
-            model: None,
-            endpoint: None,
-            api_key_env: None,
-            thinking: None,
-            reasoning_effort: None,
-            cache: None,
-        },
-        None,
-    )
-    .unwrap();
+    let pass = passthrough_speech();
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let mut stream = pass.open(expired, Box::pin(rx));
     tx.unbounded_send(vec![7, 8]).unwrap();
@@ -2994,18 +3000,19 @@ impl GatedDuplex {
 
     async fn start_responsive(io: Arc<Harness>) -> (Arc<Self>, ControlHandle) {
         let (duplex, control) =
-            Self::connect_with_desktop(io.clone(), Arc::new(AdvancingDesktop(io))).await;
+            Self::connect_with(io.clone(), Arc::new(AdvancingDesktop(io.clone())), io).await;
         control.command("explain the frame".into()).await.unwrap();
         (duplex, control)
     }
 
     async fn connect(io: Arc<Harness>) -> (Arc<Self>, ControlHandle) {
-        Self::connect_with_desktop(io.clone(), io).await
+        Self::connect_with(io.clone(), io.clone(), io).await
     }
 
-    async fn connect_with_desktop(
+    async fn connect_with(
         io: Arc<Harness>,
         desktop: Arc<dyn DesktopBackend>,
+        speech: Arc<dyn deskdive::models::Speech>,
     ) -> (Arc<Self>, ControlHandle) {
         let duplex = Arc::new(Self {
             io: io.clone(),
@@ -3026,7 +3033,7 @@ impl GatedDuplex {
             ModelBundle {
                 decider: Arc::new(NoopDecider),
                 brain: duplex.clone(),
-                speech: io.clone(),
+                speech,
                 motor: io.clone(),
                 verify: io.clone(),
                 capabilities: io.capabilities,
@@ -3499,6 +3506,41 @@ async fn full_brain_input_allows_barge_in_and_prioritizes_feedback_over_recent_a
         .await
         .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_pcm_stop_preempts_full_brain_input_and_pending_playback() {
+    let io = duplex_harness();
+    let (duplex, control) =
+        GatedDuplex::connect_with(io.clone(), io.clone(), passthrough_speech()).await;
+    control.command("explain the frame".into()).await.unwrap();
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    // The prompt and observation occupy two slots. Space the remaining
+    // packets in virtual time so the capture monitor doesn't coalesce them.
+    for sample in 100..226 {
+        mic.unbounded_send(vec![sample; 160]).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut played = duplex.played.stream();
+    duplex.events.push(Ok(BrainEvent::Audio(vec![7])));
+    assert_eq!(next_played(&mut played).await, [7]);
+    let clap = [vec![12000; 320], vec![0; 1920]].concat();
+    mic.unbounded_send(clap.repeat(2)).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    mic.unbounded_send(clap).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    assert!(!io.trace.lock().unwrap().contains(&"audio submitted"));
+    // The owner stopped without freeing a single slot or reordering any input.
+    let mut input = duplex.read_opening().await;
+    for sample in 100..226 {
+        assert!(matches!(input.next().await, Some(BrainInput::Audio(pcm)) if pcm == [sample; 160]));
+    }
+    assert!(input.next().await.is_none());
 }
 
 #[tokio::test]
@@ -5673,6 +5715,36 @@ async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority(
 }
 
 #[tokio::test]
+async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
+    use SessionState::{Paused, Terminated};
+    use deskdive::models::SpeechEvent::{Final, Partial};
+
+    for (event, expected) in [
+        (Partial("СТОП!".into()), Terminated),
+        (Final("Остановись.".into()), Terminated),
+        (Partial("ЭКСТРЕННАЯ ОСТАНОВКА".into()), Terminated),
+        (Final("отмена".into()), Paused),
+        (Partial("ОТМЕНИ".into()), Paused),
+        (Final("Отменить!".into()), Paused),
+    ] {
+        let recorder = Recorder::listening(false);
+        let control = recorder.start().await;
+        let id = review(&control, delete()).await;
+        for word in ["подтвердить", "подтверждаю", "да"] {
+            recorder.recognition.push(Ok(Partial(word.into())));
+            recorder.recognition.push(Ok(Final(word.into())));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(control.status().await.unwrap().review_id, Some(id));
+        recorder.recognition.push(Ok(event));
+        let status = until_state(&control, expected).await;
+        assert!(status.review_id.is_none());
+        assert!(recorder.io.applied.lock().unwrap().is_empty());
+        assert!(recorder.io.brains.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn wake_filters_pcm_and_background_before_provisional_and_committed_commands() {
     use deskdive::models::SpeechEvent::*;
     let recorder = Recorder::listening(true);
@@ -5845,8 +5917,9 @@ async fn barge_in_samples_the_active_output_before_flushing() {
 }
 
 #[tokio::test]
-async fn resumed_speech_cancels_a_pending_decision_and_ignore_never_opens_brain() {
-    use deskdive::models::{SpeechEvent::*, decider::*};
+async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decider() {
+    use deskdive::models::{decider::*, speech};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
     type Request = (Ctx, String, Vec<String>);
     struct Decisions(tokio::sync::mpsc::UnboundedSender<Request>);
     impl Decider for Decisions {
@@ -5859,13 +5932,10 @@ async fn resumed_speech_cancels_a_pending_decision_and_ignore_never_opens_brain(
             text: String,
             recent: Vec<String>,
         ) -> Decision<AddressabilityVerdict> {
-            let stalled = text == "stale";
             let ignore = text == "background";
             self.0.send((ctx, text, recent)).unwrap();
             Box::pin(async move {
-                if stalled {
-                    std::future::pending().await
-                } else if ignore {
+                if ignore {
                     Ok(AddressabilityVerdict::Ignore)
                 } else {
                     Ok(AddressabilityVerdict::Command)
@@ -5885,14 +5955,23 @@ async fn resumed_speech_cancels_a_pending_decision_and_ignore_never_opens_brain(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let recorder = Recorder::listening(false);
     let io = &recorder.io;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = toml::from_str(&format!(
+        "adapter='openai-stt'\nmodel='base'\nendpoint='http://{}/v1'",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
     let control = start_control(
-        config(),
+        ControlConfig {
+            early_asr_ms: 600,
+            ..config()
+        },
         io.clone(),
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
             decider: Arc::new(Decisions(tx)),
-            speech: recorder.clone(),
+            speech: speech::build(&profile, None).unwrap(),
             brain: io.clone(),
             motor: io.clone(),
             verify: io.clone(),
@@ -5901,27 +5980,73 @@ async fn resumed_speech_cancels_a_pending_decision_and_ignore_never_opens_brain(
     )
     .await
     .unwrap();
-    recorder.recognition.push(Ok(Partial("stale".into())));
-    let (stale, _, _) = rx.recv().await.unwrap();
-    recorder.recognition.push(Ok(Partial(String::new())));
-    timeout(Duration::from_secs(1), stale.cancellation_token.cancelled())
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    let utterance = async || {
+        mic.unbounded_send([vec![2200; 3200], vec![0; 9600]].concat())
+            .unwrap();
+        let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket
+    };
+    let mut socket = utterance().await;
+    for (index, delta) in ["draft", &"词".repeat(600)].into_iter().enumerate() {
+        socket
+            .write_all(
+                format!("data: {{\"type\":\"transcript.text.delta\",\"delta\":\"{delta}\"}}\n\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while recorder.partials().len() <= index {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
         .unwrap();
-    recorder.recognition.push(Ok(Partial("first".into())));
-    recorder.recognition.push(Ok(Final("first".into())));
+        assert!(rx.try_recv().is_err(), "preview triggered addressability");
+    }
+    let previews = recorder.partials();
+    assert_eq!(previews[0], "draft");
+    assert!(previews[1].ends_with('词') && previews[1].chars().count() <= 512);
+    let committed = "final ".repeat(100);
+    socket
+        .write_all(
+            format!("data: {{\"type\":\"transcript.text.done\",\"text\":\"{committed}\"}}\n\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
     until_inputs(io, 2).await;
-    assert_eq!(rx.recv().await.unwrap().1, "first");
+    let (ctx, text, recent) = rx.try_recv().unwrap();
+    assert_eq!(ctx.command_origin, Some(CommandOrigin::CommittedSpeech));
+    assert_eq!(text, committed);
+    assert!(recent.is_empty() && rx.try_recv().is_err());
+    assert_eq!(recorder.partials().last().unwrap(), "");
     io.brains.lock().unwrap()[0]
         .1
         .unbounded_send(BrainEvent::Finished)
         .unwrap();
     until_state(&control, SessionState::Listening).await;
-    recorder.recognition.push(Ok(Final("background".into())));
-    let (_, text, recent) = rx.recv().await.unwrap();
+    let mut socket = utterance().await;
+    socket
+        .write_all(b"data: {\"type\":\"transcript.text.done\",\"text\":\"background\"}\n\n")
+        .await
+        .unwrap();
+    let (_, text, recent) = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(text, "background");
-    assert_eq!(recent, ["user: first"]);
-    recorder.recognition.push(Ok(Partial("next".into())));
-    assert_eq!(rx.recv().await.unwrap().1, "next");
+    assert_eq!(recent, [format!("user: {committed}")]);
     assert_eq!(io.brains.lock().unwrap().len(), 1);
     control.stop().await.unwrap();
 }
@@ -6259,6 +6384,7 @@ async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
 struct FocusDesktopWrapper {
     inner: Arc<FakeDesktop>,
     focused_ids: Mutex<Vec<String>>,
+    refuse_activation: bool,
     /// When set, `focus_window_by_id` switches active_window to this value instead of the requested candidate.
     post_focus_override: Mutex<Option<WindowInfo>>,
     /// When set, `list_windows` returns this operational error instead of delegating.
@@ -6272,6 +6398,7 @@ impl FocusDesktopWrapper {
         Self {
             inner,
             focused_ids: Mutex::new(Vec::new()),
+            refuse_activation: false,
             post_focus_override: Mutex::new(None),
             list_error: Mutex::new(None),
             on_list_windows_active: Mutex::new(None),
@@ -6319,6 +6446,9 @@ impl DesktopBackend for FocusDesktopWrapper {
         let id = id.to_owned();
         Box::pin(async move {
             self.focused_ids.lock().unwrap().push(id.clone());
+            if self.refuse_activation {
+                return Ok(false);
+            }
             if let Some(overridden) = self.post_focus_override.lock().unwrap().clone() {
                 self.inner.set_active_window(Some(overridden));
                 return Ok(true);
@@ -6326,6 +6456,51 @@ impl DesktopBackend for FocusDesktopWrapper {
             self.inner.focus_window_by_id(&id).await
         })
     }
+}
+
+#[tokio::test]
+async fn focus_window_does_not_retry_a_refused_id_with_an_ambiguous_title() {
+    let io = Arc::new(Recorder::default());
+    let fake = Arc::new(FakeDesktop::new());
+    // A leading dash makes accidental subprocess dispatch fail deterministically
+    // in the CLI argument validator without launching a real window manager.
+    let title = "- Untitled";
+    fake.set_windows(Some(
+        ["0x10", "0x20"]
+            .map(|id| FocusCandidate {
+                id: id.into(),
+                title: title.into(),
+                app: None,
+                class: None,
+            })
+            .into(),
+    ));
+    fake.set_active_window(Some(WindowInfo {
+        id: "0x10".into(),
+        title: title.into(),
+        app: None,
+        editable: None,
+        bounds: None,
+    }));
+    let mut desktop = FocusDesktopWrapper::new(fake);
+    desktop.refuse_activation = true;
+    let desktop = Arc::new(desktop);
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+
+    let result = submit(&control, semantic("focus_window", "0x20"))
+        .await
+        .unwrap();
+    assert_eq!(*desktop.focused_ids.lock().unwrap(), ["0x20"]);
+    assert!(
+        matches!(
+            result,
+            ResultMsg::Verified(Evidence {
+                verdict: Verdict::Contradicted { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -6732,4 +6907,60 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
         .filter_map(|obs| obs.active_window.map(|w| w.id))
         .collect();
     assert_eq!(observed_ids, ["0x10", "0x20", "0x10"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_capture_and_card_presentation_leave_the_full_physical_review_window() {
+    use deskdive::overlay::{Overlay, OverlayError, PresentationSlot, Scene};
+    struct SlowHud(Arc<Harness>);
+    impl Overlay for SlowHud {
+        fn presentation_slot(&self) -> &PresentationSlot {
+            self.0.presentation_slot()
+        }
+        fn supports_confirmation(&self) -> bool {
+            true
+        }
+        fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async move {
+                if matches!(scene.pill, PillState::Reviewing(_))
+                    && self
+                        .0
+                        .scenes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|s| !matches!(s.pill, PillState::Reviewing(_)))
+                {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                }
+                self.0.present(scene).await
+            })
+        }
+        fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+            Overlay::events(&*self.0)
+        }
+        fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Ok(())
+            })
+        }
+        fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            self.0.restore_after_capture()
+        }
+    }
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_overlay(config(), Arc::new(SlowHud(io.clone())))
+        .await;
+    let id = review(&control, delete()).await;
+    assert_eq!(
+        io.last_review().deadline,
+        Instant::now() + config().review_timeout
+    );
+    tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
+    assert_eq!(control.status().await.unwrap().review_id, Some(id));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(io.applied.lock().unwrap().is_empty());
 }

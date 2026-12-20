@@ -178,6 +178,30 @@ fn damage_across_displays_maps_both_source_and_destination() {
 #[path = "../src/tray/macos.rs"]
 mod tray_macos;
 
+#[cfg(not(target_os = "macos"))]
+use deskdive::overlay;
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn status_item_keeps_distinct_recording_tags_when_the_menu_refreshes() {
+    use deskdive::{
+        i18n::{I18nCatalog, Locale, MsgKey},
+        recording::RecordingState,
+    };
+    let mut panel = overlay::panel::QuickPanel::default();
+    panel.settings.locale = Locale::Ru;
+    let ru = I18nCatalog::new(Locale::Ru);
+    let (start, label) = tray_macos::recording_entry(&panel).unwrap();
+    assert_eq!(label, ru.text(MsgKey::RecStart));
+    panel.recording.state = RecordingState::ProtectedPaused;
+    let (stop, label) = tray_macos::recording_entry(&panel).unwrap();
+    assert_eq!(label, ru.text(MsgKey::RecStop));
+    assert_ne!(start, stop);
+    assert!(panel.tray_tooltip().contains("REC 00:00"));
+    panel.recording.state = RecordingState::Unavailable;
+    assert!(tray_macos::recording_entry(&panel).is_none());
+}
+
 #[test]
 fn ordered_out_ids_are_omitted_but_missing_live_ids_fail_closed() {
     use filter::{active_ids, valid_hud};

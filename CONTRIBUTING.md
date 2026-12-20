@@ -1,35 +1,56 @@
 # Contributing to DeskDive
 
-DeskDive is built around a small core (~13-18 MB single native binary across macOS, Windows, and Linux) and fast iteration. Because the primary maintainer's workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
+DeskDive is built around a small core (~10-14 MB single native binary across macOS, Windows, and Linux) and fast iteration. Because the primary maintainer's workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
 
-DeskDive follows a **focused direct PRs, design-first for major changes, and strict merge bar** workflow: small verified fixes are lightweight to open, while larger architectural changes should be aligned before writing code, and safety, licensing, binary-size, and verification standards before merge remain strict.
+DeskDive follows a **two-track contribution model: small focused PRs merged directly, and large or core-area proposals consolidated per release**: narrow, verified fixes are lightweight to open and merge directly, while larger features and core-area changes are queued by default for batch architectural consolidation in an upcoming release so the codebase stays cohesive and contributors do not spend time repeatedly rebasing. Safety, licensing, binary-size, and verification standards before merge remain strict.
 
 ## Before opening a pull request
 
-### Direct PRs welcome
+### Track 1: Direct PRs (welcome and merged directly)
 
 You do not need prior issue approval before opening a PR for:
 
 - Narrow bug fixes with clear reproduction steps and verification
 - Localized macOS, Windows, or Linux Wayland (Hyprland, KDE Plasma, GNOME) bug fixes
+- Focused, single-concern performance or diagnostics fixes with tests
 - Small model adapter or routing fixes and tests
-- Accurate documentation updates and typo fixes
+- Lightweight host adapters and accurate documentation updates or typo fixes
 
-### Discuss first (required for major changes)
+### Track 2: Large features and core-area changes (queued for consolidation by default)
 
-Before writing code for any of the following, open a short Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) first to align on design, scope, and safety boundaries:
+For any of the following, please open a concise Issue, concrete hardware reproduction, or lightweight prototype first rather than investing in a full pull request:
 
 - New display, input, or audio backends
 - Changes to core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs))
 - Changes touching safety gates (physical takeover, `Confirm`, or fail-closed defaults)
-- Cross-platform refactors or large new features
-- New dependencies that meaningfully grow the ~13-18 MB release binary
+- Changes to the core control state machine (`src/control/`), `src/session.rs`, `src/mcp.rs`, or IPC protocol compatibility
+- Cross-platform refactors or large new features (`size/L`, over 400 non-lockfile lines)
+- Work overlapping multiple open proposals in the same module
+- New dependencies that meaningfully grow the ~10-14 MB release binary
 
-Unsolicited large or unaligned PRs in these areas may be paused or closed without a full review so we can align on the design first and avoid rework.
+Large external feature PRs carry long-term architectural and maintenance costs, so by default they are not merged directly one by one. Instead, they are labeled `queued-for-consolidation` and paused without requiring repeated rebases. When related proposals accumulate for an upcoming release, maintainers design them cohesively from the top-level architecture and absorb them together. Every incorporated issue, reproduction, prototype, or PR keeps contributor attribution via `Co-authored-by` trailers, linked issues and PRs, and release-notes credit.
 
-### Out-of-scope PRs
+Maintainers retain an `accepted` exception to merge pre-aligned or verified platform contributions directly when that keeps the architecture clean.
 
-Unsolicited badge-only edits, drive-by repo-wide formatting sweeps, speculative refactors, or untested PRs may be closed without review.
+### Keep no more than 3 open PRs at a time
+
+To keep review bandwidth fair and avoid branches going stale against `main`, keep no more than **3 open PRs** at a time per contributor. See an open PR through before opening another batch.
+
+### Label guide
+
+- **`bug`**, **`help wanted`**, **`accepted`**: open for focused direct PRs.
+- **`queued-for-consolidation`**, **`needs-design-alignment`**, **`deferred`**: queued for architectural consolidation or paused pending design alignment. Please do not open duplicate large PRs for these topics or rebase repeatedly while they wait.
+
+### Usually not merged
+
+We typically do not merge:
+
+- Untested non-trivial changes
+- Sweeping style-only or "readability" rewrites that do not fix behavior or performance
+- Unaligned giant refactors or multi-topic PR bundles
+- Changes that conflict with the ~10-14 MB single-binary footprint or fail-closed safety invariants
+- Code or claims the submitter cannot explain or verify
+- Unsolicited badge-only edits or drive-by repo-wide formatting sweeps
 
 ### Questions and setup help
 
@@ -81,23 +102,23 @@ git push origin main
 
 Every PR using AI tools must meet the same standards:
 
-1. Keep the change focused on a single concern (and align on design first for new backends, core trait changes, safety-gate changes, cross-platform refactors, or large features).
+1. Keep the change focused on a single concern (and submit an Issue, reproduction, or lightweight prototype first for large features or core-area changes).
 2. Submit a working, verified change: include automated checks plus real hardware testing or a concrete before/after reproduction where applicable, rather than relying on maintainers for multi-round debugging.
-3. Briefly note the tool or model used and what was tested in the PR template.
+3. Write your PR description and review replies in your own words rather than pasting raw AI-generated commentary, and briefly note the tool or model used and what was tested in the PR template.
 
-Untested PRs (whether human- or AI-written), or diffs padded with unrelated defensive refactors, may be closed without review.
+Autonomous unreviewed agent PRs, untested PRs (whether human- or AI-written), or diffs padded with unrelated defensive refactors may be closed without review.
 
 ## Review cadence and community testing
 
-- DeskDive reviews and merges PRs on a regular cadence aligned with the active release milestone, prioritizing focused bug fixes and verified real-hardware platform fixes.
+- DeskDive reviews and merges focused Track 1 PRs on a regular cadence prioritized by milestone and impact, especially verified real-hardware platform fixes.
 - Passing CI and local tests are the entry floor for review, not the merge bar by themselves; every PR is also checked for architectural fit, fail-closed defaults, scope discipline, accurate docs/disclosures, and effective regression tests.
 - Keep diffs small and focused; split structural refactors from behavior changes so reviews converge cleanly.
-- Avoid stacking multiple overlapping PRs in review at once; let active review loops converge before opening more large PRs.
-- Reviews aim for clean, verifiable convergence on a small diff. If a PR remains unverified, keeps growing across revisions, or turns into an extended debugging loop without converging, maintainers may close it, ask to split it, or land a minimal implementation directly (crediting the original author via `Co-authored-by`).
-- Large diffs (`size/L`), dependency changes, new backends, or edits to core trait or safety-gate files opened without a linked `accepted` Issue may be labeled `needs-design-alignment` until scope is aligned (maintainers can add `accepted` directly for focused fixes).
+- Keep no more than 3 open PRs at a time per contributor, and avoid stacking overlapping PRs in review.
+- Reviews aim for clean, verifiable convergence on a small diff. If a PR remains unverified, keeps growing across revisions, or turns into an extended debugging loop without converging, maintainers may close it, ask to split it, or absorb the underlying need into a release consolidation (crediting contributors via `Co-authored-by` and release notes).
+- Large diffs (`size/L`), dependency changes, new backends, or edits to core trait, safety-gate, `src/session.rs`, `src/mcp.rs`, or workflow files opened without an `accepted` Issue may be labeled `queued-for-consolidation` by default (maintainers can add `accepted` directly for pre-aligned or focused exceptions).
 - Real-machine testing on open PRs (especially macOS, Wayland compositors, and multi-monitor Windows) is welcome in PR comments and directly helps unblock merges.
 - PRs with missing verification, failing CI, or merge conflicts may be labeled `needs-info` until updated (auto-closed after **30 days** of inactivity, and always reopenable).
-- Valid work targeting an upcoming milestone may be labeled `deferred` while the current milestone settles.
+- Valid work targeting an upcoming milestone may be labeled `deferred` or `queued-for-consolidation` while the current milestone settles.
 
 ## Architecture
 
@@ -114,7 +135,7 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 - Keep IPC messages and cross-surface action schemas backwards-compatible, or
   explicitly negotiate capabilities so older daemons do not silently ignore new
   fields.
-- Keep the default release build near 13-18 MB as a single binary across
+- Keep the default release build near 10-14 MB as a single binary across
   macOS, Windows, and Linux. Record the release-size impact of new dependencies
   in the PR.
 

@@ -79,6 +79,8 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     }
 }
 
@@ -1265,6 +1267,8 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {
@@ -5569,4 +5573,59 @@ data: {"type":"message_stop"}
         "{out:?}"
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn each_http_codec_honors_the_profile_edge_and_its_own_response_deadline() {
+    for adapter in [
+        "openai-compat",
+        "anthropic",
+        "gemini-http",
+        "openai-responses",
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, adapter);
+        p.timeout_secs = Some(1);
+        p.vision_max_edge = Some(32);
+        let model = brain::build(&p, None).unwrap();
+        let mut events = model.open(
+            context(),
+            stream::iter([frame(1, 128, 64), BrainInput::Text("inspect".into())]).boxed(),
+        );
+        let mut request = tokio::select! {
+            request = Request::read(&listener) => request,
+            event = events.next() => panic!("{adapter}: {event:?}"),
+        };
+        let body = request.json().to_string();
+        let jpeg = body
+            .split_once("/9j/")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let image =
+            image::load_from_memory(&STANDARD.decode(format!("/9j/{jpeg}")).unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (32, 16));
+        request
+            .stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), events.next())
+                .await
+                .is_err()
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_millis(10), events.next()).await,
+                Ok(Some(Err(ModelError::DeadlineExceeded)))
+            ),
+            "{adapter}"
+        );
+        tokio::time::resume();
+    }
 }

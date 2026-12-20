@@ -1,14 +1,15 @@
 # Benchmarks and Verified Platform Boundaries
 
-All measurements below come from real builds and isolated verification runs completed for `v0.4.0` in December 2026. Known limitations and unverified paths are listed directly alongside passing numbers.
+All measurements below come from real builds and isolated verification runs completed for `v0.4.0` and `v0.4.1` in December 2026. Known limitations and unverified paths are listed directly alongside passing numbers.
 
-## Release binary sizes (`v0.4.0`)
+## Release binary sizes (`v0.4.1`, fat-LTO stripped)
 
 | Platform | Target / Features | Size |
 | --- | --- | --- |
-| **Linux x86_64** | `x86_64-unknown-linux-gnu` (`--features wayland` + TUI + Daemon + 6 locales) | **18,953,976 B (`18.1 MiB`)** |
-| **macOS Apple Silicon** | `aarch64-apple-darwin` | **14,055,040 B (`13.4 MiB`)** |
-| **Windows x64** | `x86_64-pc-windows-gnu` (cross-compiled release verification) | **15,561,216 B (`14.8 MiB`)** |
+| **Linux x86_64** | `x86_64-unknown-linux-gnu` (`--features wayland` + TUI + Daemon + 7 locales) | **14,500,800 B (`13.83 MiB`)** |
+| **Linux x86_64 (default)** | `x86_64-unknown-linux-gnu` (default features) | **13,862,152 B (`13.22 MiB`)** |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` (Apple M4 native build) | **10,728,848 B (`10.23 MiB`)** |
+| **Windows x64** | `x86_64-pc-windows-gnu` (cross-compiled release verification) | **11,997,696 B (`11.44 MiB`)** |
 
 ## Linux X11 (`i9-14900KF + RTX 4090`, Ubuntu Kylin 22.04)
 
@@ -45,6 +46,7 @@ All measurements below come from real builds and isolated verification runs comp
   - `confirm`: **5.69 ms p50** (max `8.03 ms`)
   - `motor`: **5.57 ms p50** (max `8.19 ms`)
 - **Calm `300 ms` pre-click guard**: `2 px` pointer drift still clicks; `3 px` drift cancels cleanly (`Err(Cancelled)`).
+- **Takeover latency during active 4K recording (`v0.4.1` Apple M4)**: `grant_motion` **3.33 ms p50** (max `10.76 ms`), `drag` **28.19 ms p50** (max `30.57 ms`).
 
 ## Windows 10/11 (`1920x1080`, `96` and `144` DPI)
 

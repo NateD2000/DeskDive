@@ -6,6 +6,7 @@ use deskdive::{
     desktop::FakeDesktop,
     i18n::{I18nCatalog, Locale, MsgKey},
     overlay::{FakeOverlay, HudOptions, OverlayShape, PillState},
+    recording::{RecordingErrorCode, RecordingState, RecordingStatus},
     telemetry::{HistoryRecord, UsageSummary, history::*},
     tui::*,
 };
@@ -171,6 +172,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             ..Default::default()
         },
         active_route: Some("Studio / model".into()),
+        watch: Default::default(),
         active_jobs: 0,
         permission_pending: false,
         instance: Some(InstanceMetadata {
@@ -178,6 +180,8 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             nonce,
             protocol_version: 2,
         }),
+        recording: Default::default(),
+        voice_device: Default::default(),
     };
     app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status)))
 }
@@ -231,6 +235,12 @@ fn terminal_matrix() {
                         ]
                     };
                     for (i, title) in titles.into_iter().enumerate() {
+                        if w < 80 {
+                            assert!(t(title).width() <= 10);
+                            if locale == Locale::Ru && style != 2 {
+                                assert_eq!(t(title), ["Сеанс", "Модели", "Журнал", "Система"][i]);
+                            }
+                        }
                         let item = format!("{} {}", i + 1, t(title));
                         assert!(header.contains(&item), "{text}");
                         if i == tab as usize {
@@ -246,8 +256,308 @@ fn terminal_matrix() {
             }
         }
     }
-    assert_eq!(counts, [72; 3]);
+    assert_eq!(counts, [84; 3]);
 }
+
+#[test]
+fn watcher_is_passive_and_localized_in_live() {
+    use deskdive::daemon::WatchState;
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::Ru);
+    let ru = I18nCatalog::new(Locale::Ru);
+    assert!(!draw(&app, 60, 24).contains(ru.text(MsgKey::WatchRow)));
+    for (state, key) in [
+        (WatchState::Idle, MsgKey::WatchIdle),
+        (WatchState::Watching, MsgKey::WatchActive),
+        (WatchState::Matched, MsgKey::WatchMatched),
+        (WatchState::LocalOnly, MsgKey::WatchLocalOnly),
+        (WatchState::Unavailable, MsgKey::WatchUnavailable),
+    ] {
+        let mut data = app.status.clone().unwrap();
+        data.watch.state = state;
+        data.watch.condition = Some("private condition".into());
+        app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(data)));
+        for ascii in [false, true] {
+            app.display.ascii = ascii;
+            let text = draw(&app, 60, 24);
+            let t = |k| if ascii { ru.ascii_text(k) } else { ru.text(k) };
+            assert!(
+                text.contains(t(MsgKey::WatchRow)) && text.contains(t(key)),
+                "{text}"
+            );
+            assert!(!text.contains("private"));
+        }
+        assert_eq!(app.tab, Tab::Live);
+        assert_eq!(app.notice, None);
+        assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
+    }
+}
+
+#[test]
+fn live_and_models_share_one_progress_line_and_a_job_scoped_steer_editor() {
+    use deskdive::daemon::{
+        JobRef, SteerDelivery, SteerReceipt, UplinkCapabilities, UplinkInfo, UplinkProgressEntry,
+        UplinkProgressPage,
+    };
+    let (_dir, _path, mut app) =
+        fixture("[uplinks.codex]\nkind='acp'\nenabled=true\nexecutable='codex'\n");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let mut status = app.status.clone().unwrap();
+    status.active_jobs = 1;
+    app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status.clone())));
+    let job_ref = JobRef(uuid::Uuid::new_v4());
+    let list = |job| {
+        IpcResponse::Uplinks(vec![UplinkInfo {
+            name: "codex".into(),
+            kind: deskdive::config::UplinkKind::Acp,
+            active_job: Some(job),
+            permission_pending: false,
+            capabilities: UplinkCapabilities {
+                progress: true,
+                steer: true,
+                ..Default::default()
+            },
+        }])
+    };
+    app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
+    let read = |after_seq| IpcRequest::UplinkProgress {
+        job_ref,
+        after_seq,
+        limit: Some(32),
+    };
+    let progress = |entries| {
+        IpcResponse::UplinkProgress(UplinkProgressPage {
+            job_ref,
+            entries,
+            next_cursor: 2,
+            finished: false,
+        })
+    };
+    app.receive(
+        &read(0),
+        Ok(progress(vec![
+            UplinkProgressEntry {
+                seq: 1,
+                timestamp_ms: 1,
+                message: "obsolete".into(),
+            },
+            UplinkProgressEntry {
+                seq: 2,
+                timestamp_ms: 2,
+                message: format!("current\nstep {} hidden", "字".repeat(1000)),
+            },
+        ])),
+    );
+    app.receive(&read(2), Ok(progress(vec![])));
+    let catalog = I18nCatalog::new(Locale::En);
+    for (tab, delivery, message) in [
+        (Tab::Live, SteerDelivery::Queued, MsgKey::UplinkSteerQueued),
+        (
+            Tab::Models,
+            SteerDelivery::Forwarded,
+            MsgKey::UplinkSteerForwarded,
+        ),
+    ] {
+        if tab == Tab::Models {
+            keys(&mut app, &[Char('2'), End]);
+        }
+        for width in [60, 79, 80, 119, 120] {
+            let text = draw(&app, width, 24);
+            assert_eq!(text.matches("current step").count(), 1, "{text}");
+            assert!(!text.contains("obsolete") && !text.contains("hidden"));
+            assert!(text.contains(catalog.text(MsgKey::UplinkSteer)));
+        }
+        keys(&mut app, &[Enter, Char('q'), Char('1'), Char('x')]);
+        app.paste(" go");
+        app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status.clone())));
+        app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
+        assert!(draw(&app, 60, 24).contains("q1x go_"));
+        assert_eq!(app.tab, tab);
+        let steer = IpcRequest::UplinkSteer {
+            job_ref,
+            text: "q1x go".into(),
+        };
+        assert_eq!(app.handle(Enter), Action::Request(steer.clone()));
+        assert_eq!(app.handle(Enter), Action::None);
+        app.receive(
+            &steer,
+            Ok(IpcResponse::Steered(SteerReceipt { job_ref, delivery })),
+        );
+        assert!(draw(&app, 60, 24).contains(catalog.text(message)));
+    }
+    for (failure, key) in [
+        (Err(io::ErrorKind::TimedOut.into()), MsgKey::TuiTimedOut),
+        (
+            Ok(IpcResponse::Error {
+                code: "steer_timeout".into(),
+                message:
+                    "Steering timed out. Delivery unknown. Check job progress before retrying."
+                        .into(),
+            }),
+            MsgKey::TuiTimedOut,
+        ),
+        (
+            Ok(IpcResponse::Error {
+                code: "unavailable".into(),
+                message: "private".into(),
+            }),
+            MsgKey::UplinkSteerFailed,
+        ),
+    ] {
+        keys(&mut app, &[Enter, Char('a')]);
+        let Action::Request(req) = app.handle(Enter) else {
+            panic!()
+        };
+        app.receive(&req, failure);
+        assert_eq!(app.notice, Some(key));
+        app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
+        keys(&mut app, &[Enter, Esc]);
+    }
+    keys(&mut app, &[Enter, Char('z')]);
+    app.receive(
+        &IpcRequest::UplinkList,
+        Ok(list(JobRef(uuid::Uuid::new_v4()))),
+    );
+    assert!(!draw(&app, 60, 24).contains("current step"));
+    assert_eq!(app.handle(Enter), Action::None);
+    assert!(!draw(&app, 60, 24).contains("z_"));
+}
+
+#[test]
+fn live_recording_uses_acknowledged_status_and_localized_notices() {
+    let (_dir, _path, mut app) = fixture("");
+    assert_eq!(app.handle(Char('v')), Action::None);
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::Ru);
+    let ru = I18nCatalog::new(Locale::Ru);
+    let off = draw(&app, 60, 24);
+    assert!(off.contains(ru.text(MsgKey::RecRow)));
+    assert!(off.contains(ru.text(MsgKey::RecOff)));
+    assert_eq!(
+        app.handle(Char('v')),
+        Action::Request(IpcRequest::RecordStart)
+    );
+    let mut rec = RecordingStatus {
+        state: RecordingState::Recording,
+        elapsed_secs: Some(84),
+        output_dir: Some("/tmp/Ёж".into()),
+        ..Default::default()
+    };
+    app.receive(
+        &IpcRequest::RecordStart,
+        Ok(IpcResponse::Recording(rec.clone())),
+    );
+    let active = draw(&app, 60, 24);
+    assert!(active.contains("REC 01:24 · /tmp/Ёж"), "{active}");
+    assert!(active.contains(ru.text(MsgKey::RecNoticeStarted)));
+    let mut refresh = app.status.clone().unwrap();
+    refresh.recording.state = RecordingState::ProtectedPaused;
+    app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(refresh)));
+    let paused = draw(&app, 60, 24);
+    assert!(paused.contains(ru.text(MsgKey::RecProtectedPaused)));
+    assert!(!paused.contains(ru.text(MsgKey::RecNoticeStarted)));
+    assert_eq!(
+        app.handle(Char('v')),
+        Action::Request(IpcRequest::RecordStop)
+    );
+    rec.state = RecordingState::ProtectedPaused;
+    app.receive(
+        &IpcRequest::RecordStatus,
+        Ok(IpcResponse::Recording(rec.clone())),
+    );
+    assert!(draw(&app, 60, 24).contains(ru.text(MsgKey::RecProtectedPaused)));
+    app.display.ascii = true;
+    assert!(draw(&app, 60, 24).contains("REC 01:24"));
+    app.display.ascii = false;
+    app.receive(
+        &IpcRequest::RecordStop,
+        Ok(IpcResponse::Recording(Default::default())),
+    );
+    assert!(draw(&app, 60, 24).contains(ru.text(MsgKey::RecNoticeStopped)));
+    rec.state = RecordingState::Unavailable;
+    rec.error_code = Some(RecordingErrorCode::NoFfmpeg);
+    rec.error_detail = Some("private-error".into());
+    app.receive(
+        &IpcRequest::RecordStatus,
+        Ok(IpcResponse::Recording(rec.clone())),
+    );
+    assert_eq!(app.handle(Char('v')), Action::None);
+    let unavailable = draw(&app, 60, 24);
+    assert!(unavailable.contains(ru.text(MsgKey::RecUnavailable)));
+    assert!(unavailable.contains(ru.text(MsgKey::RecNoFfmpeg)));
+    assert!(!unavailable.contains("private-error"));
+    rec.state = RecordingState::Failed;
+    rec.error_code = Some(RecordingErrorCode::DiskFull);
+    app.receive(&IpcRequest::RecordStart, Ok(IpcResponse::Recording(rec)));
+    assert!(draw(&app, 60, 24).contains(ru.text(MsgKey::RecDiskFull)));
+    assert_eq!(
+        app.handle(Char('v')),
+        Action::Request(IpcRequest::RecordStart)
+    );
+}
+#[test]
+fn recording_preferences_edit_persist_and_keep_the_draft_across_ipc() {
+    let (_dir, path, mut app) = fixture("");
+    let nonce = uuid::Uuid::new_v4();
+    let ru = I18nCatalog::new(Locale::Ru);
+    connected(&mut app, nonce, 1, Locale::Ru);
+    keys(&mut app, &[Char('4'), Home, Down, Down, Down, Down, Enter]);
+    let settings = draw(&app, 60, 24);
+    for key in [
+        MsgKey::RecDir,
+        MsgKey::RecIncludeHud,
+        MsgKey::RecDiskLimit,
+        MsgKey::RecDiskLimitOff,
+    ] {
+        assert!(settings.contains(ru.text(key)), "{settings}");
+    }
+    keys(&mut app, &[Enter]);
+    app.paste("/tmp/Ёж 123");
+    connected(&mut app, nonce, 2, Locale::Ru);
+    app.receive(
+        &IpcRequest::RecordStatus,
+        Ok(IpcResponse::Recording(Default::default())),
+    );
+    assert!(draw(&app, 60, 24).contains("/tmp/Ёж 123_"));
+    keys(
+        &mut app,
+        &[Enter, Down, Enter, Down, Enter, Char('0'), Enter],
+    );
+    assert_eq!(app.notice, Some(MsgKey::TuiSaveFailed));
+    let saved = || AppConfig::from_file(&path).unwrap().recording;
+    assert_eq!(saved().max_disk_mb, None);
+    keys(
+        &mut app,
+        &[Backspace, Char('5'), Char('1'), Char('2'), Enter],
+    );
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    assert_eq!(saved().output_dir.as_deref(), Some("/tmp/Ёж 123"));
+    assert!(!saved().include_hud);
+    assert_eq!(saved().max_disk_mb, Some(512));
+    assert!(fs::read_to_string(&path).unwrap().contains("# keep this"));
+    let settings = draw(&app, 60, 24);
+    assert!(settings.contains("512") && settings.contains("без автоудаления"));
+    app.display.ascii = true;
+    assert!(draw(&app, 60, 24).contains("512"));
+    keys(&mut app, &[Enter]);
+    erase(&mut app);
+    type_text(&mut app, "Off");
+    keys(&mut app, &[Enter]);
+    assert_eq!(saved().max_disk_mb, None);
+    keys(&mut app, &[Enter, Char('3'), Char('2'), Char('1'), Enter]);
+    keys(
+        &mut app,
+        &[Enter, Backspace, Backspace, Backspace, Enter, Home, Enter],
+    );
+    erase(&mut app);
+    keys(&mut app, &[Esc, Enter]);
+    assert_eq!(saved().output_dir.as_deref(), Some("/tmp/Ёж 123"));
+    erase(&mut app);
+    keys(&mut app, &[Enter, Esc, Char('1')]);
+    assert_eq!(app.tab, Tab::Live);
+    assert_eq!(saved().output_dir, None);
+    assert_eq!(saved().max_disk_mb, None);
+}
+
 #[test]
 fn wizard_non_destructive() {
     let dir = tempfile::tempdir().unwrap();
@@ -452,6 +762,57 @@ fn add_edit_delete_every_protocol() {
     }
 }
 #[test]
+fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor() {
+    let (_dir, path, mut app) = fixture(
+        "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc' # model\nvision_max_edge=900\ntimeout_secs=42 # timeout\n[control]\nmodel_timeout_secs=87 # global\n",
+    );
+    app.settings.locale = Locale::En;
+    keys(&mut app, &[Char('2'), Enter]);
+    let detail = draw(&app, 60, 24);
+    assert!(
+        detail
+            .lines()
+            .any(|line| line.contains("Wait (s)") && line.contains("42")),
+        "{detail}"
+    );
+    keys(&mut app, &[Esc, Char('e'), End, Up, Up, Enter]);
+    for invalid in ["0", "-1", "1.5", "no", "18446744073709551616"] {
+        erase(&mut app);
+        app.paste(invalid);
+        keys(&mut app, &[Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaveFailed));
+        assert_eq!(
+            AppConfig::from_file(&path).unwrap().providers["studio"].timeout_secs,
+            Some(42)
+        );
+    }
+    erase(&mut app);
+    app.paste("105");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let disk = fs::read_to_string(&path).unwrap();
+    assert!(disk.contains("105 # timeout"), "{disk}");
+    assert_eq!(
+        AppConfig::from_file(&path).unwrap().providers["studio"].timeout_secs,
+        Some(105)
+    );
+    keys(&mut app, &[Char('e'), End, Up, Up, Enter]);
+    erase(&mut app);
+    keys(&mut app, &[Enter, End, Enter]);
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.providers["studio"].timeout_secs, None);
+    assert_eq!(saved.providers["studio"].vision_max_edge, Some(900));
+    assert_eq!(saved.control.model_timeout_secs, Some(87));
+    let disk = fs::read_to_string(path).unwrap();
+    assert!(disk.contains("# keep this") && disk.contains("# model") && disk.contains("# global"));
+    assert!(
+        draw(&app, 120, 32)
+            .lines()
+            .any(|l| l.contains("Wait (s)") && l.contains("Default"))
+    );
+}
+
+#[test]
 fn role_overrides_survive_rename_and_block_referenced_delete() {
     let (_root, path, mut a) = fixture("[providers.studio]\nkind='sglang-omni'\nmodel='a'\n");
     a.handle(Char('2'));
@@ -568,7 +929,10 @@ fn status_refresh_keeps_the_draft_and_rebases_after_restart() {
         a.receive(&IpcRequest::Status, Err(kind.into()));
         a.handle(Char('1'));
         assert_eq!(a.handle(Char('s')), Action::None);
-        assert_eq!(a.handle(Char('r')), Action::Request(IpcRequest::Status));
+        assert_eq!(
+            a.handle(Char('r')),
+            Action::Request(IpcRequest::StatusCurrent)
+        );
     }
 }
 #[tokio::test]
@@ -663,6 +1027,13 @@ fn wizard_title_fits_60x24_across_all_locales() {
                 );
                 if ascii {
                     assert!(screen(&term).is_ascii())
+                }
+                if step == Step::Language && locale == Locale::Ru {
+                    assert!(screen(&term).contains(if ascii {
+                        "Russian"
+                    } else {
+                        "Русский"
+                    }));
                 }
             }
         }

@@ -40,7 +40,36 @@ pub trait Decider: Send + Sync {
     fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict>;
     /// Only consulted for an action already allowed by the deterministic gate.
     fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation>;
+    /// Only the host can supply fresh OS evidence of editable focus.
+    fn risk_escalation_with_focus(
+        &self,
+        ctx: Ctx,
+        input: RiskInput,
+        _editable: Option<bool>,
+    ) -> Decision<RiskEscalation> {
+        self.risk_escalation(ctx, input)
+    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict>;
+    /// Semantic visual condition assessment for passive watchers.
+    /// Text-only or luminance-diff routes MUST return `Uncertain`.
+    fn assess_condition(&self, _ctx: Ctx, _input: ConditionInput) -> Decision<ConditionVerdict> {
+        Box::pin(std::future::ready(Ok(ConditionVerdict::Uncertain {
+            reason: "Condition assessment unsupported".into(),
+        })))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConditionInput {
+    pub frame: Arc<RgbaImage>,
+    pub condition: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConditionVerdict {
+    Match { reason: String },
+    NoMatch { reason: String },
+    Uncertain { reason: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +144,7 @@ pub fn build(
     match profile.adapter.as_str() {
         "disabled" => Ok(Arc::new(NoopDecider)),
         "local" => Ok(Arc::new(LocalDecider::default())),
-        _ => bind(profile, api_key, Billing::default()),
+        _ => Ok(bind(profile, api_key, Billing::default())?),
     }
 }
 
@@ -123,7 +152,7 @@ pub(in crate::models) fn bind(
     profile: &ProfileConfig,
     key: Option<&str>,
     billing: Billing,
-) -> Result<Arc<dyn Decider>, ModelError> {
+) -> Result<Arc<Remote>, ModelError> {
     let wire = if let Some(route) = billing.route() {
         route.protocol
     } else {
@@ -183,7 +212,7 @@ fn valid(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.chars().take(limit + 1).count() <= limit
 }
 
-async fn encode(frames: Vec<Arc<RgbaImage>>) -> Result<Vec<String>, ModelError> {
+async fn encode(frames: Vec<Arc<RgbaImage>>, edge: Option<u32>) -> Result<Vec<String>, ModelError> {
     if frames.is_empty() {
         return Ok(Vec::new());
     }
@@ -196,7 +225,7 @@ async fn encode(frames: Vec<Arc<RgbaImage>>) -> Result<Vec<String>, ModelError> 
                 {
                     return Err(ModelError::Config("Invalid decision frame size".into()));
                 }
-                let url = vision::png_url(frame)?;
+                let (url, _) = vision::png_url(frame, edge.unwrap_or(u32::MAX))?;
                 if url.len() > 32 * 1024 * 1024 + "data:image/png;base64,".len() {
                     return Err(ModelError::Config(
                         "Decision image exceeds upload limit".into(),
@@ -211,12 +240,19 @@ async fn encode(frames: Vec<Arc<RgbaImage>>) -> Result<Vec<String>, ModelError> 
 }
 
 #[derive(Clone)]
-struct Remote {
+pub(super) struct Remote {
     http: vision::Http,
     wire: WireProtocol,
 }
 
 impl Remote {
+    pub(super) fn with_billing(&self, billing: Billing) -> Arc<Self> {
+        Arc::new(Self {
+            http: self.http.clone().with_billing(billing),
+            wire: self.wire,
+        })
+    }
+
     fn typed(&self) -> bool {
         matches!(
             self.wire,
@@ -232,7 +268,7 @@ impl Remote {
     ) -> Result<Value, ModelError> {
         cancellable(ctx, async {
             ctx.check_budget()?;
-            let images = encode(frames).await?;
+            let images = encode(frames, self.http.vision_max_edge).await?;
             ctx.check_budget()?;
             let http = &self.http;
             if data["mode"] == "verify_frames" {
@@ -246,6 +282,15 @@ impl Remote {
                 });
             }
             match self.wire {
+                WireProtocol::LegacyVlx if data["mode"] == "assess_condition" => {
+                    // The bridge requires a pair. Ask its current-state stop
+                    // question on the same frame and ignore the change verdict.
+                    let question = json!({"mode":"verify_frames", "expected_effect":data["condition"],
+                        "stop_condition":data["condition"]});
+                    let mut pair = images;
+                    pair.push(pair[0].clone());
+                    vlx::send(http, question, pair).await
+                }
                 WireProtocol::LegacyVlx => vlx::send(http, data, images).await,
                 WireProtocol::SystemOne => systemone::send(http, data, images).await,
                 WireProtocol::OpenAiDecisions => decisions::send(http, data, images).await,
@@ -363,6 +408,48 @@ impl Decider for Remote {
         })
     }
 
+    fn assess_condition(&self, ctx: Ctx, input: ConditionInput) -> Decision<ConditionVerdict> {
+        let backend = self.clone();
+        Box::pin(async move {
+            if !backend.http.accepts_decision_images() {
+                return Ok(ConditionVerdict::Uncertain {
+                    reason: "Text-only decision route".into(),
+                });
+            }
+            let condition = input.condition.trim();
+            if !valid(condition, 4000) {
+                return Err(ModelError::Config("Invalid visual condition".into()));
+            }
+            let legacy = backend.wire == WireProtocol::LegacyVlx;
+            let data = json!({"mode":"assess_condition","condition":condition});
+            let reply = backend.request(&ctx, data, vec![input.frame]).await?;
+            if backend.typed() || legacy {
+                let probability =
+                    backend.probability(&reply, if legacy { "stop" } else { "condition" })?;
+                let reason = format!("Condition probability {probability}");
+                return Ok(if probability >= HIGH {
+                    ConditionVerdict::Match { reason }
+                } else if probability <= LOW {
+                    ConditionVerdict::NoMatch { reason }
+                } else {
+                    ConditionVerdict::Uncertain { reason }
+                });
+            }
+            let reason = reply["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| valid(s, 4000))
+                .ok_or_else(|| ModelError::Protocol("Missing condition reason".into()))?
+                .to_owned();
+            match reply["verdict"].as_str() {
+                Some("match") => Ok(ConditionVerdict::Match { reason }),
+                Some("no_match") => Ok(ConditionVerdict::NoMatch { reason }),
+                Some("uncertain") => Ok(ConditionVerdict::Uncertain { reason }),
+                _ => Err(ModelError::Protocol("Invalid condition verdict".into())),
+            }
+        })
+    }
+
     fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
         let backend = self.clone();
         Box::pin(async move {
@@ -427,6 +514,9 @@ impl Decider for Remote {
 
 fn prompt(data: Value) -> String {
     let instruction = match data["mode"].as_str() {
+        Some("assess_condition") => {
+            "Does the current screenshot visibly satisfy the condition? Give a match, no_match or uncertain verdict and a brief reason. Use uncertain when evidence is insufficient."
+        }
         Some("verify_frames") => {
             "Compare before and after in order. Give a confirmed, contradicted or uncertain verdict for the expected effect and a brief reason."
         }
@@ -475,6 +565,10 @@ pub(in crate::models) fn questions(state: &mut Value) -> Result<Vec<Question<'_>
         Some("risk_escalation") => vec![predicate(
             "review",
             "Does this action need review for data loss, disclosure, an external commitment, a sensitive or mismatched target, or ambiguity?",
+        )],
+        Some("assess_condition") => vec![predicate(
+            "condition",
+            "Does the screenshot visibly satisfy the condition in state?",
         )],
         Some("verify_frames") => vec![
             predicate(

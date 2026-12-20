@@ -414,7 +414,9 @@ fn save_preserves_comments_and_provider_references_and_refuses_secrets() {
 #[path = "control_support.rs"]
 pub mod support;
 use deskdive::{
+    config::RecordingSettings,
     overlay::{FakeOverlay, panel::PanelAction},
+    recording::{FakeRecordingBackend, RecordingController, RecordingState},
     telemetry::JsonlLedger,
 };
 use std::sync::Arc;
@@ -428,6 +430,246 @@ async fn resident(dir: &std::path::Path) -> DaemonServer {
         JsonlLedger::new(dir.join("ledger")).unwrap(),
     )
     .unwrap()
+}
+
+fn recorder(dir: &std::path::Path, backend: FakeRecordingBackend) -> RecordingController {
+    RecordingController::with_backend(
+        RecordingSettings {
+            output_dir: Some(dir.join("recordings").display().to_string()),
+            ..Default::default()
+        },
+        None,
+        None,
+        Arc::new(backend),
+    )
+}
+
+use deskdive::{
+    overlay::panel::QuickPanel,
+    tray::{TrayAvailability, TrayHost},
+};
+use tokio::sync::watch;
+
+struct Tray(watch::Sender<QuickPanel>);
+impl TrayHost for Tray {
+    fn availability(&self) -> watch::Receiver<TrayAvailability> {
+        watch::channel(TrayAvailability::Available).1
+    }
+    fn actions(&self) -> futures::stream::BoxStream<'static, PanelAction> {
+        Box::pin(futures::stream::pending())
+    }
+    fn update(&self, panel: QuickPanel) -> std::io::Result<()> {
+        self.0.send_replace(panel);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn recording_notifications_reuse_the_panel_until_a_settings_change() {
+    if !isolated_home("recording_notifications_reuse_the_panel_until_a_settings_change") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut panels) = watch::channel(QuickPanel::default());
+    let controller = recorder(dir.path(), FakeRecordingBackend::default());
+    let server = DaemonServer::new_with_options(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap()),
+        None,
+        Some(Arc::new(Tray(tx))),
+        None,
+        None,
+    )
+    .unwrap()
+    .with_recording(controller.clone());
+    let background = server.run_background();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        panels.changed().await.unwrap();
+        let mut expected = panels.borrow_and_update().clone();
+        assert!(expected.recording.include_hud);
+        // A fresh skin scan would see the new pack on the next watch notification.
+        let skin = deskdive::config::default_config_dir()
+            .unwrap()
+            .join("skins/testpack");
+        std::fs::create_dir_all(&skin).unwrap();
+        std::fs::write(skin.join("skin.toml"), "").unwrap();
+        controller.update_settings(RecordingSettings {
+            include_hud: false,
+            ..Default::default()
+        });
+        panels.wait_for(|p| !p.recording.include_hud).await.unwrap();
+        expected.recording = controller.status();
+        assert_eq!(*panels.borrow(), expected);
+        assert_eq!(
+            server.request(IpcRequest::RecordStatus).await,
+            IpcResponse::Recording(expected.recording)
+        );
+        server.panel_action(PanelAction::ToggleMute).await;
+        panels.wait_for(|p| p.settings.muted).await.unwrap();
+        assert!(
+            panels
+                .borrow()
+                .available_skins
+                .iter()
+                .any(|s| s.as_str() == "testpack")
+        );
+    })
+    .await
+    .unwrap();
+    server.cancellation_token().cancel();
+    background.await.unwrap();
+}
+
+#[tokio::test]
+async fn recording_ipc_and_panel_share_one_optional_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = resident(dir.path()).await;
+    assert!(matches!(server.request(IpcRequest::RecordStatus).await,
+        IpcResponse::Error { code, .. } if code == "unavailable"));
+    let controller = recorder(dir.path(), FakeRecordingBackend::default().with_audio(true));
+    let server = server.with_recording(controller.clone());
+    assert!(matches!(server.request(IpcRequest::RecordStop).await,
+        IpcResponse::Error { code, .. } if code == "not_active"));
+    let started = server.request(IpcRequest::RecordStart).await;
+    assert_eq!(started, IpcResponse::Recording(controller.status()));
+    assert!(controller.status().is_active() && controller.status().has_audio);
+    assert!(
+        matches!(server.panel_action(PanelAction::StartRecording).await,
+        IpcResponse::Error { code, .. } if code == "already_active")
+    );
+    let IpcResponse::Status(status) = server.request(IpcRequest::Status).await else {
+        panic!()
+    };
+    assert!(status.grant_owner.is_none());
+    assert_eq!(status.recording.state, RecordingState::Recording);
+    assert_eq!(
+        server.request(IpcRequest::RecordStatus).await,
+        IpcResponse::Recording(status.recording)
+    );
+    assert!(
+        matches!(server.panel_action(PanelAction::StopRecording).await,
+        IpcResponse::Recording(s) if s.state == RecordingState::Idle && s.last_file.is_some())
+    );
+    assert!(
+        matches!(server.panel_action(PanelAction::StartRecording).await,
+        IpcResponse::Recording(s) if s.is_active())
+    );
+    assert!(matches!(server.request(IpcRequest::RecordStop).await,
+        IpcResponse::Recording(s) if s.state == RecordingState::Idle && s.last_file.is_some()));
+}
+
+#[tokio::test]
+async fn recording_requests_pick_up_saved_preferences_without_restarting() {
+    use deskdive::config::persist::save_recording_settings;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let controller = recorder(dir.path(), FakeRecordingBackend::default());
+    let original = controller.status();
+    assert!(original.include_hud);
+    let server = resident(dir.path()).await.with_recording(controller);
+    let output = dir.path().join("other");
+    let settings = RecordingSettings {
+        output_dir: Some(output.display().to_string()),
+        include_hud: false,
+        max_disk_mb: Some(1),
+    };
+    save_recording_settings(&path, &settings).unwrap();
+    let IpcResponse::Recording(idle) = server.request(IpcRequest::RecordStatus).await else {
+        panic!()
+    };
+    assert_eq!(idle.output_dir, settings.output_dir);
+    assert!(!idle.include_hud);
+
+    // Each entry point must pick up edits independently.
+    save_recording_settings(
+        &path,
+        &RecordingSettings {
+            output_dir: original.output_dir.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let IpcResponse::Status(status) = server.request(IpcRequest::Status).await else {
+        panic!()
+    };
+    assert_eq!(status.recording, original);
+    save_recording_settings(&path, &settings).unwrap();
+    let IpcResponse::Recording(active) = server.request(IpcRequest::RecordStart).await else {
+        panic!()
+    };
+    assert!(active.is_active() && !active.include_hud);
+    assert_eq!(active.output_dir, settings.output_dir);
+    let IpcResponse::Recording(stopped) = server.request(IpcRequest::RecordStop).await else {
+        panic!()
+    };
+    let file = std::path::PathBuf::from(stopped.last_file.unwrap());
+    assert_eq!(file.parent(), Some(output.as_path()));
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    // A partially edited file must leave the last valid cap in force.
+    std::fs::write(&path, "[recording").unwrap();
+    assert!(matches!(server.request(IpcRequest::RecordStart).await,
+        IpcResponse::Error { code, .. } if code == "disk_full"));
+}
+
+#[tokio::test]
+async fn shutdown_revokes_control_and_releases_inputs_before_recording_finishes() {
+    use deskdive::control::SessionState;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(support::Harness::default());
+    let controller = recorder(
+        dir.path(),
+        FakeRecordingBackend::default().with_stop_delay(Duration::from_millis(500)),
+    );
+    let mut changes = controller.subscribe();
+    let server = DaemonServer::new(
+        io.start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap()
+    .with_recording(controller.clone());
+    let background = server.run_background();
+    let control = server.control();
+    let _grant = control
+        .acquire_grant(GrantOwner::Cli, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = control.status().await.unwrap();
+    assert_eq!(before.grant_owner, Some(GrantOwner::Cli));
+    assert!(
+        matches!(server.request(IpcRequest::RecordStart).await, IpcResponse::Recording(s) if s.is_active())
+    );
+    io.trace.lock().unwrap().clear();
+    server.cancellation_token().cancel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        changes.wait_for(|s| s.state == RecordingState::Stopping),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let after = control.status().await.unwrap();
+    assert_eq!(after.state, SessionState::Terminated);
+    assert_ne!(before.execution_epoch, after.execution_epoch);
+    assert!(after.grant_owner.is_none());
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(!background.is_finished());
+    background.await.unwrap();
+    assert_eq!(controller.status().state, RecordingState::Idle);
+    assert!(controller.status().last_file.is_some());
 }
 
 #[cfg(unix)]
@@ -746,8 +988,11 @@ async fn only_the_active_agent_card_can_authorize_a_job() {
         &format!(
             r#"{ACP}
 assert read()["result"]["outcome"]=={{"outcome":"selected","optionId":"once"}}
-open(__file__+".approved","w").close()
 rpc(id=req["id"],result={{"stopReason":"end_turn"}})
+again=read()
+assert again["method"]=="session/prompt" and again["params"]["prompt"][0]["text"]=="continue"
+open(__file__+".approved","w").close()
+rpc(id=again["id"],result={{"stopReason":"end_turn"}})
 "#
         ),
     );
@@ -807,6 +1052,18 @@ rpc(id=req["id"],result={{"stopReason":"end_turn"}})
             panic!()
         };
         assert_eq!(request.job_ref, receipt.job_ref);
+        assert_eq!(
+            server
+                .request(IpcRequest::UplinkSteer {
+                    job_ref: receipt.job_ref,
+                    text: "continue".into()
+                })
+                .await,
+            IpcResponse::Steered(SteerReceipt {
+                job_ref: receipt.job_ref,
+                delivery: SteerDelivery::Queued
+            })
+        );
         desktop.inject_physical(deskdive::desktop::InputKind::Motion { dx: 90., dy: 30. });
         assert_eq!(
             server.control().status().await.unwrap().grant_owner,
@@ -1472,23 +1729,46 @@ async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
+    use deskdive::{daemon::ipc::IpcWireRequest, i18n::Locale};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let endpoint = dir.path().join("run/daemon.sock");
     let server = resident(dir.path()).await;
+    assert!(
+        matches!(server.panel_action(PanelAction::SetLocale(Locale::Ru)).await,
+        IpcResponse::Settings(s) if s.locale == Locale::Ru)
+    );
     let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
 
-    // Unversioned v1 IpcRequest::Status still succeeds.
-    let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
-    let status_bytes = rmp_serde::to_vec_named(&IpcRequest::Status).unwrap();
-    stream.write_u32(status_bytes.len() as u32).await.unwrap();
-    stream.write_all(&status_bytes).await.unwrap();
-    stream.flush().await.unwrap();
-    let len = stream.read_u32().await.unwrap() as usize;
-    let mut buf = vec![0; len];
-    stream.read_exact(&mut buf).await.unwrap();
-    let status_resp: IpcResponse = rmp_serde::from_slice(&buf).unwrap();
-    assert!(matches!(status_resp, IpcResponse::Status(_)));
+    // Baseline 69842ca also speaks v2 but cannot deserialize "ru".
+    for bytes in [
+        rmp_serde::to_vec_named(&IpcRequest::Status).unwrap(),
+        rmp_serde::to_vec_named(&IpcWireRequest {
+            protocol_version: 1,
+            request: IpcRequest::Status,
+        })
+        .unwrap(),
+        rmp_serde::to_vec_named(&IpcWireRequest {
+            protocol_version: 2,
+            request: IpcRequest::Status,
+        })
+        .unwrap(),
+    ] {
+        let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+        stream.write_u32(bytes.len() as u32).await.unwrap();
+        stream.write_all(&bytes).await.unwrap();
+        let mut buf = vec![0; stream.read_u32().await.unwrap() as usize];
+        stream.read_exact(&mut buf).await.unwrap();
+        let status_resp: IpcResponse = rmp_serde::from_slice(&buf).unwrap();
+        assert!(matches!(status_resp, IpcResponse::Status(s) if s.settings.locale == Locale::En));
+    }
+    let client = LocalIpcClient::new(&endpoint);
+    assert!(matches!(client.status().await.unwrap(),
+        IpcResponse::Status(s) if s.settings.locale == Locale::Ru));
+    for request in [IpcRequest::Status, IpcRequest::StatusCurrent] {
+        assert!(matches!(server.request(request).await,
+            IpcResponse::Status(s) if s.settings.locale == Locale::Ru));
+    }
 
     // Unversioned v1 IpcRequest::Pause mutation is cleanly rejected with protocol_mismatch.
     let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
@@ -1507,6 +1787,40 @@ async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
 
     server.cancellation_token().cancel();
     task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_falls_back_once_when_an_older_v2_daemon_closes_the_stream() {
+    use deskdive::daemon::ipc::IpcWireRequest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = dir.path().join("old.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let server = resident(dir.path()).await;
+    let peer = async {
+        for expected in [IpcRequest::StatusCurrent, IpcRequest::Status] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let wire: IpcWireRequest = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(wire.protocol_version, 2);
+            assert_eq!(wire.request, expected);
+            if expected == IpcRequest::Status {
+                let bytes = rmp_serde::to_vec_named(&server.request(expected).await).unwrap();
+                stream.write_u32(bytes.len() as u32).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+        }
+    };
+    let client = LocalIpcClient::new(endpoint);
+    let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(client.status(), peer)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(reply.unwrap(), IpcResponse::Status(_)));
 }
 
 #[tokio::test]
@@ -1737,4 +2051,563 @@ async fn listening_replays_only_the_requested_timestamp_on_the_canvas() {
         HistoryDescriptor::Point([0.25, 0.5].try_into().unwrap())
     );
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_steer_and_progress_keep_the_latest_64_entries_and_one_live_panel_line() {
+    use deskdive::config::{UplinkConfig, UplinkKind};
+    let (dir, _) = uplink_tests::wire::agent(
+        UplinkKind::LocalStream,
+        r#"
+job=read()["job_ref"]
+for i in range(1,76):
+    send(type="progress",job_ref=job,message=str(i))
+send(type="progress",job_ref=job,message="done\n"+"文"*2000)
+assert read()=={"type":"steer","job_ref":job,"text":"finish"}
+send(type="progress",job_ref=job,message="final")
+send(type="finished",job_ref=job,outcome="completed")
+"#,
+    );
+    let mut app = AppConfig::default();
+    app.uplinks.insert(
+        "agent".into(),
+        UplinkConfig {
+            enabled: true,
+            kind: UplinkKind::LocalStream,
+            executable: "python3".into(),
+            argv: vec![dir.path().join("stdio fixture.py").display().to_string()],
+        },
+    );
+    let (tx, mut panels) = watch::channel(QuickPanel::default());
+    let server = DaemonServer::new_with_options(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &app,
+        Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap()),
+        None,
+        Some(Arc::new(Tray(tx))),
+        None,
+        None,
+    )
+    .unwrap();
+    let client = LocalIpcClient::new(dir.path().join("run/test.sock"));
+    let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
+    let IpcResponse::Prompted(PromptReceipt { job_ref }) = client
+        .request(IpcRequest::UplinkPrompt {
+            name: "agent".into(),
+            text: "go".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let progress = |after_seq, limit| IpcRequest::UplinkProgress {
+        job_ref,
+        after_seq,
+        limit,
+    };
+    let IpcResponse::UplinkProgress(_) = client.request(progress(0, None)).await.unwrap() else {
+        panic!("missing progress page")
+    };
+    let line = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        panels.wait_for(|p| {
+            p.uplink_progress
+                .as_deref()
+                .is_some_and(|s| s.starts_with("done"))
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .uplink_progress
+    .clone()
+    .unwrap();
+    assert!(!line.contains('\n') && line.chars().count() <= 256);
+    let IpcResponse::UplinkProgress(page) = client.request(progress(0, Some(3))).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(!page.finished);
+    assert_eq!(
+        page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [13, 14, 15]
+    );
+    assert_eq!(page.next_cursor, 15);
+    let IpcResponse::UplinkProgress(page) = client
+        .request(progress(page.next_cursor, Some(1000)))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(page.entries.len(), 61);
+    assert_eq!(page.entries[0].message, "16");
+    assert_eq!(page.entries.last().unwrap().message, line);
+    assert_eq!(page.next_cursor, 76);
+    for (id, text) in [(JobRef(uuid::Uuid::new_v4()), "stale"), (job_ref, "  ")] {
+        assert!(matches!(
+            client
+                .request(IpcRequest::UplinkSteer {
+                    job_ref: id,
+                    text: text.into()
+                })
+                .await
+                .unwrap(),
+            IpcResponse::Error { .. }
+        ));
+    }
+    let steer = IpcRequest::UplinkSteer {
+        job_ref,
+        text: "finish".into(),
+    };
+    assert_eq!(
+        client.request(steer.clone()).await.unwrap(),
+        IpcResponse::Steered(SteerReceipt {
+            job_ref,
+            delivery: SteerDelivery::Forwarded
+        })
+    );
+    drop(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            panels.wait_for(|p| p.active_jobs == 0 && p.uplink_progress.is_none()),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    let IpcResponse::UplinkProgress(page) = client
+        .request(progress(page.next_cursor, None))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(page.finished);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].message, "final");
+    assert_eq!(page.next_cursor, 77);
+    assert!(matches!(
+        client.request(steer).await.unwrap(),
+        IpcResponse::Error { .. }
+    ));
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+}
+
+mod passive_watch {
+    use super::*;
+    use deskdive::{
+        daemon::watch::Watcher,
+        desktop::{DesktopBackend, FakeDesktop, MonitorInfo, Rect},
+        models::{decider::Decision, *},
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct Conditions {
+        calls: AtomicUsize,
+        stalled: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    }
+    impl Decider for Conditions {
+        fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {
+            unreachable!()
+        }
+        fn verify_frames(&self, _: Ctx, _: VerifyFramesInput) -> Decision<Verdict> {
+            unreachable!()
+        }
+        fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
+            unreachable!()
+        }
+        fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
+            unreachable!()
+        }
+        fn assess_condition(&self, ctx: Ctx, input: ConditionInput) -> Decision<ConditionVerdict> {
+            assert_eq!(ctx.execution_mode, ExecutionMode::Guide);
+            assert_eq!(input.condition, "ready?");
+            if ctx.budget.as_ref().is_some_and(BudgetGuard::exceeded) {
+                return Box::pin(async { Err(ModelError::Unavailable("budget exhausted".into())) });
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if input.frame.get_pixel(0, 0)[0] == 127 {
+                *self.stalled.lock().unwrap() = Some(ctx.cancellation_token);
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(async move {
+                Ok(if input.frame.get_pixel(0, 0)[0] == 255 {
+                    ConditionVerdict::Match {
+                        reason: "ready".into(),
+                    }
+                } else {
+                    ConditionVerdict::NoMatch {
+                        reason: "loading".into(),
+                    }
+                })
+            })
+        }
+    }
+
+    fn config(kind: &str) -> AppConfig {
+        AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [watch]
+            enabled=true
+            interval_ms=20
+            condition="ready?"
+            [routing]
+            decide="observer"
+            [providers.observer]
+            kind="{kind}"
+            model="gpt-4o"
+        "#
+        ))
+        .unwrap()
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        server: DaemonServer,
+        desktop: Arc<FakeDesktop>,
+        overlay: Arc<FakeOverlay>,
+        decider: Arc<Conditions>,
+        panels: watch::Receiver<QuickPanel>,
+        task: tokio::task::JoinHandle<()>,
+    }
+    impl Fixture {
+        async fn start(app: AppConfig, meter: SessionMeter) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let overlay = Arc::new(FakeOverlay::new());
+            let desktop = Arc::new(
+                FakeDesktop::with_monitors(vec![MonitorInfo {
+                    id: "primary".into(),
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 64,
+                        height: 48,
+                    },
+                    scale_factor: 1.,
+                    primary: true,
+                    work_area: None,
+                }])
+                .unwrap(),
+            );
+            let decider = Arc::new(Conditions::default());
+            let (tx, panels) = watch::channel(QuickPanel::default());
+            let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+            let control = deskdive::control::start_control(
+                support::config(),
+                desktop.clone(),
+                overlay.clone(),
+                None,
+                routing::build_models(&Default::default()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let server = DaemonServer::new_with_options(
+                control,
+                overlay.clone(),
+                dir.path().join("config.toml"),
+                &app,
+                Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap()),
+                None,
+                Some(Arc::new(Tray(tx))),
+                None,
+                Some(desktop.clone()),
+            )
+            .unwrap()
+            .with_watcher(Watcher::new(
+                &app,
+                plan.decide,
+                meter,
+                decider.clone(),
+                desktop.clone(),
+                overlay.clone(),
+            ));
+            let task = server.run_background();
+            Self {
+                _dir: dir,
+                server,
+                desktop,
+                overlay,
+                decider,
+                panels,
+                task,
+            }
+        }
+        async fn wait(&mut self, state: WatchState, calls: u64) -> DaemonStatus {
+            let panel = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.panels
+                    .wait_for(|p| p.watch.state == state && p.watch.calls_used == calls),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+            let IpcResponse::Status(status) = self.server.request(IpcRequest::Status).await else {
+                panic!()
+            };
+            assert_eq!(status.watch, panel.watch);
+            assert!(status.grant_owner.is_none());
+            status
+        }
+        async fn close(self) {
+            self.server.cancellation_token().cancel();
+            tokio::time::timeout(Duration::from_secs(2), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!self.overlay.is_hidden());
+            assert!(self.desktop.recorded().is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn changed_pixels_trigger_one_assessment_without_publishing_or_resuming() {
+        let mut f = Fixture::start(config("ollama"), SessionMeter::new(None)).await;
+        let first = f.desktop.observe(Default::default()).await.unwrap();
+        f.wait(WatchState::Watching, 1).await;
+        assert_eq!(
+            f.server.request(IpcRequest::Pause).await,
+            IpcResponse::Accepted
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.decider.calls.load(Ordering::Relaxed), 1);
+        f.desktop
+            .set_frame(image::RgbaImage::from_pixel(64, 48, image::Rgba([255; 4])))
+            .unwrap();
+        let status = f.wait(WatchState::Matched, 2).await;
+        assert!(status.watch.last_match_ms.is_some());
+        assert_eq!(
+            status.session.state,
+            deskdive::control::SessionState::Paused
+        );
+        assert_eq!(f.desktop.observation_metadata().len(), 1);
+        assert_eq!(
+            f.desktop
+                .observe(Default::default())
+                .await
+                .unwrap()
+                .observation_id,
+            first.observation_id + 1
+        );
+        f.close().await;
+    }
+    #[tokio::test]
+    async fn closing_the_daemon_cancels_an_inflight_watch_without_waiting_for_its_deadline() {
+        let mut f = Fixture::start(config("ollama"), SessionMeter::new(None)).await;
+        f.wait(WatchState::Watching, 1).await;
+        f.desktop
+            .set_frame(image::RgbaImage::from_pixel(64, 48, image::Rgba([127; 4])))
+            .unwrap();
+        let token = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(token) = f.decider.stalled.lock().unwrap().take() {
+                    break token;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let control = f.server.control().clone();
+        let _lease = control
+            .acquire_grant(GrantOwner::Cli, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let epoch = control.status().await.unwrap().execution_epoch;
+        f.close().await;
+        assert!(token.is_cancelled());
+        let status = control.status().await.unwrap();
+        assert!(status.grant_owner.is_none());
+        assert_ne!(status.execution_epoch, epoch);
+    }
+
+    #[tokio::test]
+    async fn verified_free_local_assessments_match_with_a_zero_spending_limit() {
+        let mut app = config("ollama");
+        app.control.max_session_micro_usd = Some(0);
+        let meter = SessionMeter::new(app.control.max_session_micro_usd);
+        let mut f = Fixture::start(app, meter).await;
+        f.wait(WatchState::Watching, 1).await;
+        f.desktop
+            .set_frame(image::RgbaImage::from_pixel(64, 48, image::Rgba([255; 4])))
+            .unwrap();
+        let status = f.wait(WatchState::Matched, 2).await;
+        assert!(status.watch.note.is_none());
+        assert_eq!(f.decider.calls.load(Ordering::Relaxed), 2);
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_assessments_require_opt_in_a_call_limit_and_a_live_budget() {
+        let mut app = config("openai");
+        let mut f = Fixture::start(app.clone(), SessionMeter::new(None)).await;
+        f.wait(WatchState::LocalOnly, 0).await;
+        assert_eq!(f.decider.calls.load(Ordering::Relaxed), 0);
+        f.close().await;
+        app.watch.allow_remote = true;
+        let mut f = Fixture::start(app.clone(), SessionMeter::new(None)).await;
+        f.wait(WatchState::Unavailable, 0).await;
+        f.close().await;
+        app.watch.max_calls = Some(1);
+        let meter = SessionMeter::new(Some(1));
+        meter.record_micro_usd(1);
+        let mut f = Fixture::start(app.clone(), meter).await;
+        f.wait(WatchState::Unavailable, 0).await;
+        assert_eq!(f.decider.calls.load(Ordering::Relaxed), 0);
+        f.close().await;
+        let mut f = Fixture::start(app, SessionMeter::new(Some(10))).await;
+        f.wait(WatchState::Unavailable, 1).await;
+        f.desktop
+            .set_frame(image::RgbaImage::from_pixel(64, 48, image::Rgba([255; 4])))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.decider.calls.load(Ordering::Relaxed), 1);
+        f.close().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_steer_reports_uncertain_delivery_and_closes_the_partial_stream() {
+    use deskdive::config::{UplinkConfig, UplinkKind};
+    use std::time::Duration;
+    let (dir, _) = uplink_tests::wire::agent(
+        UplinkKind::LocalStream,
+        r#"
+import time
+req=read()
+send(type="progress",job_ref=req["job_ref"],message="ready")
+time.sleep(30)
+"#,
+    );
+    let mut app = AppConfig::default();
+    app.uplinks.insert(
+        "agent".into(),
+        UplinkConfig {
+            enabled: true,
+            kind: UplinkKind::LocalStream,
+            executable: "python3".into(),
+            argv: vec![dir.path().join("stdio fixture.py").display().to_string()],
+        },
+    );
+    let server = DaemonServer::new(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &app,
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let IpcResponse::Prompted(PromptReceipt { job_ref }) = server
+        .request(IpcRequest::UplinkPrompt {
+            name: "agent".into(),
+            text: "go".into(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    let progress = IpcRequest::UplinkProgress {
+        job_ref,
+        after_seq: 0,
+        limit: None,
+    };
+    tokio::time::timeout(Duration::from_secs(4),async {
+        while !matches!(server.request(progress.clone()).await, IpcResponse::UplinkProgress(p) if !p.entries.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    // The child is alive but no longer drains its pipe.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let result = server
+        .request(IpcRequest::UplinkSteer {
+            job_ref,
+            text: "x".repeat(900_000),
+        })
+        .await;
+    assert!(
+        matches!(result, IpcResponse::Error {ref code, ref message} if code == "steer_timeout" && message.contains("unknown")),
+        "{result:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "only one five-second write attempt"
+    );
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(server.request(progress.clone()).await, IpcResponse::UplinkProgress(p) if p.finished) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn status_reports_live_voice_device_recovery_and_degraded_states() {
+    use deskdive::audio::{AudioBackend, AudioError, MockAudio, Pcm, VoiceDeviceState};
+    use futures::{future::BoxFuture, stream::BoxStream};
+    use std::sync::Mutex;
+
+    struct StatefulAudio {
+        inner: MockAudio,
+        state: Arc<Mutex<VoiceDeviceState>>,
+    }
+
+    impl AudioBackend for StatefulAudio {
+        fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+            self.inner.capture_16k()
+        }
+        fn play_24k(&self, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+            self.inner.play_24k(pcm)
+        }
+        fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
+            self.inner.flush_playback()
+        }
+        fn is_playing(&self) -> bool {
+            self.inner.is_playing()
+        }
+        fn voice_device_state(&self) -> VoiceDeviceState {
+            self.state.lock().unwrap().clone()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(VoiceDeviceState::Healthy));
+    let audio = Arc::new(StatefulAudio {
+        inner: MockAudio::new(),
+        state: state.clone(),
+    });
+    let server = DaemonServer::new(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap()
+    .with_voice_device(audio);
+
+    for expected in [
+        VoiceDeviceState::Recovering { attempt: 2 },
+        VoiceDeviceState::Degraded {
+            reason: "endpoint lost".into(),
+        },
+    ] {
+        *state.lock().unwrap() = expected.clone();
+        let IpcResponse::Status(status) = server.request(IpcRequest::Status).await else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.voice_device, expected);
+    }
 }

@@ -1,5 +1,5 @@
-//! Transcriptions take a file, not an unbounded microphone stream. End a WAV
-//! on trailing silence or at the segment limit, and flush the final partial WAV.
+//! Split live audio into bounded WAVs. Only a confirmed pause commits the
+//! joined utterance. File transcription also flushes its last WAV on EOF.
 use std::{
     collections::VecDeque,
     sync::{
@@ -8,7 +8,8 @@ use std::{
     },
 };
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use tokio::time::{Duration, Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent};
@@ -23,8 +24,10 @@ const BLOCK: usize = RATE / 50;
 const PRE_ROLL: usize = 4 * BLOCK; // 80 ms, including the first loud block
 const MIN_FLOOR: f32 = 160.0;
 const MAX_FLOOR: f32 = 512.0;
-const MAX_SAMPLES: usize = RATE * 30;
+pub(super) const MAX_SAMPLES: usize = RATE * 30;
 const SILENCE: usize = RATE * 2 / 5;
+const PREVIEW_CHARS: usize = 512;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
 fn stream_rejected(message: &str) -> bool {
     let status = message
@@ -37,6 +40,7 @@ fn stream_rejected(message: &str) -> bool {
 pub(super) struct Transcriber {
     billing: Billing,
     local: bool,
+    timeout_secs: Option<u64>,
     transport: Transport,
     model: String,
     streaming: Arc<AtomicBool>,
@@ -60,14 +64,10 @@ impl Transcriber {
             .ok_or_else(|| ModelError::Config("Transcription requires a model".into()))?;
         Ok(Self {
             billing,
+            timeout_secs: profile.timeout_secs,
             local: url::Url::parse(endpoint)
                 .ok()
-                .is_some_and(|url| match url.host() {
-                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                    Some(url::Host::Domain("localhost")) => true,
-                    _ => false,
-                }),
+                .is_some_and(|url| super::loopback(&url)),
             transport,
             streaming: Arc::new(AtomicBool::new(model != "whisper-1")),
             model,
@@ -77,9 +77,10 @@ impl Transcriber {
     async fn transcribe(
         &self,
         ctx: &Ctx,
-        pcm: &[i16],
-        events: &Events<SpeechEvent>,
-    ) -> Result<(), ModelError> {
+        pcm: Pcm,
+        previews: Option<&Events<SpeechEvent>>,
+        controlled: bool,
+    ) -> Result<String, ModelError> {
         let try_stream = self.streaming.load(Ordering::Relaxed);
         let send = async |stream| {
             let boundary = Uuid::new_v4().simple().to_string();
@@ -90,10 +91,16 @@ impl Transcriber {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(multipart(&boundary, &self.model, pcm, stream));
-            BoundedWire::start(ctx, &self.billing, Reports::Cumulative(None), || request)
-                .await
-                .map_err(|e| e.error)
+                .body(multipart(&boundary, &self.model, &pcm, stream));
+            BoundedWire::start(
+                ctx,
+                &self.billing,
+                self.timeout_secs,
+                Reports::Cumulative(None),
+                || request,
+            )
+            .await
+            .map_err(|e| e.error)
         };
         let (mut records, retried_without_streaming) = match send(try_stream).await {
             Ok(records) => (records, false),
@@ -103,19 +110,58 @@ impl Transcriber {
             Err(error) => return Err(error),
         };
         let mut text = String::new();
-        while let Some(record) = records.next().await.map_err(|e| e.error)? {
+        let mut due = None;
+        let mut dirty = false;
+        loop {
+            let mut next = std::pin::pin!(records.next());
+            // Coalesce each burst without cancelling the pending record read.
+            let record = match (controlled, previews, due) {
+                (true, Some(events), Some(at)) => match timeout_at(at, &mut next).await {
+                    Ok(record) => record,
+                    Err(_) => {
+                        events.emit(SpeechEvent::Partial(preview(&text))).await?;
+                        due = None;
+                        next.await
+                    }
+                },
+                _ => next.await,
+            };
+            let Some(record) = record.map_err(|e| e.error)? else {
+                break;
+            };
             match record["type"].as_str() {
                 Some("transcript.text.delta") => {
-                    text.push_str(record["delta"].as_str().ok_or_else(invalid_response)?);
-                    events.emit(SpeechEvent::Partial(text.clone())).await?;
+                    let delta = record["delta"].as_str().ok_or_else(invalid_response)?;
+                    if let Some(events) = previews
+                        && !delta.is_empty()
+                    {
+                        text.push_str(delta);
+                        if text.len() > PREVIEW_CHARS * 4 {
+                            text = preview(&text);
+                        }
+                        let now = Instant::now();
+                        if controlled {
+                            due.get_or_insert(now + PREVIEW_INTERVAL);
+                        } else if due.is_none_or(|at| now >= at) {
+                            events.emit(SpeechEvent::Partial(preview(&text))).await?;
+                            due = Some(now + PREVIEW_INTERVAL);
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
+                    }
                 }
                 Some("transcript.text.done") | None => {
                     let final_text = record["text"].as_str().ok_or_else(invalid_response)?;
                     if retried_without_streaming {
                         self.streaming.store(false, Ordering::Relaxed);
                     }
-                    events.emit(SpeechEvent::Final(final_text.into())).await?;
-                    return events.emit(SpeechEvent::SpeechEnded).await;
+                    if let Some(events) = previews
+                        && dirty
+                    {
+                        events.emit(SpeechEvent::Partial(preview(&text))).await?;
+                    }
+                    return Ok(final_text.into());
                 }
                 _ => {}
             }
@@ -124,6 +170,27 @@ impl Transcriber {
             "Transcription ended without final text".into(),
         ))
     }
+}
+
+fn preview(text: &str) -> String {
+    if let Some((index, ch)) = text.char_indices().rev().nth(PREVIEW_CHARS - 1)
+        && index > 0
+    {
+        format!("…{}", &text[index + ch.len_utf8()..])
+    } else {
+        text.into()
+    }
+}
+
+fn append_segment(text: &mut String, segment: &str) {
+    if !text.is_empty()
+        && !segment.is_empty()
+        && !text.ends_with(char::is_whitespace)
+        && !segment.starts_with(char::is_whitespace)
+    {
+        text.push(' ');
+    }
+    text.push_str(segment);
 }
 
 // Zero padding can share a block with a short clip. Keep it in the WAV
@@ -203,23 +270,27 @@ enum Segment {
     Start,
     Early(Pcm),
     Retract,
-    Commit(Pcm),
+    Upload { samples: Pcm, finish: bool },
 }
 
 fn segments(
     ctx: Ctx,
     mut pcm: Input<Pcm>,
-    policy: Option<super::CapturePolicy>,
+    mut policy: Option<super::CapturePolicy>,
+    local: bool,
 ) -> Output<Segment> {
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
         gate.controlled = policy.is_some();
+        let eot = policy.as_mut().and_then(|p| p.eot.take());
+        let mut previous_tail = Vec::new();
+        let mut extended = false;
         let (early, silence, minimum, check) = policy.map_or((SILENCE, SILENCE, 0, None), |cfg| {
             (cfg.early, cfg.silence, cfg.minimum, cfg.check)
         });
         let mut block = Vec::with_capacity(BLOCK);
         let mut speculative = false;
-        let mut overflow = false;
+        let mut rolled = false;
         let mut voiced = 0;
         let mut frame = Vec::new().into_iter();
         loop {
@@ -227,8 +298,19 @@ fn segments(
             while block.len() < BLOCK {
                 if let Some(sample) = frame.next() {
                     block.push(sample);
+                    if gate.samples.len() + block.len() == MAX_SAMPLES {
+                        break;
+                    }
                     if gate.in_speech
-                        && [early, silence].contains(&(gate.quiet + block.len()))
+                        && [
+                            early,
+                            if extended {
+                                silence.saturating_mul(2)
+                            } else {
+                                silence
+                            },
+                        ]
+                        .contains(&(gate.quiet + block.len()))
                         && block_level(&block).0 < 2.0 * gate.floor
                     {
                         break;
@@ -270,6 +352,7 @@ fn segments(
                     events.emit(Segment::Start).await?;
                 }
                 gate.quiet = padding;
+                extended = false;
                 if speculative {
                     events.emit(Segment::Retract).await?;
                     speculative = false;
@@ -277,38 +360,63 @@ fn segments(
             }
             block.clear();
             let full = gate.samples.len() >= MAX_SAMPLES;
-            let pause = gate.quiet >= silence && check.is_none_or(|test| test(&gate.samples));
-            gate.in_speech = !pause;
-            // A file can flush at EOF or roll over at the WAV limit. Neither
-            // boundary authorizes a live command. Drop an oversized utterance
-            // through its next pause so its tail cannot become a new command.
-            if gate.controlled && full && !pause {
-                overflow = true;
+            let mut pause = gate.quiet >= silence && check.is_none_or(|test| test(&gate.samples));
+            if pause
+                && voiced >= minimum
+                && let Some(sidecar) = &eot
+            {
+                // A low probability can extend this pause once, never shorten
+                // the configured silence or defer an utterance indefinitely.
+                if !extended {
+                    extended = !sidecar.complete(&previous_tail, &gate.samples).await;
+                }
+                pause = !extended || gate.quiet >= silence.saturating_mul(2);
             }
-            if eof || full || pause {
+            gate.in_speech = !pause;
+            if gate.controlled && full && !pause {
+                if eot.is_some() {
+                    previous_tail =
+                        gate.samples[MAX_SAMPLES - crate::models::wire::turn::WINDOW..].to_vec();
+                }
+                events
+                    .emit(Segment::Upload {
+                        samples: std::mem::take(&mut gate.samples),
+                        finish: false,
+                    })
+                    .await?;
+                rolled = true;
+                speculative = false;
+            } else if eof || full || pause {
                 if gate.controlled && pause {
                     let keep = gate.quiet.min(RATE / 10).min(gate.samples.len());
                     gate.pre_roll
                         .extend(&gate.samples[gate.samples.len() - keep..]);
                 }
-                if (!gate.controlled || (pause && !overflow))
-                    && gate.samples.len() > gate.quiet
-                    && voiced >= minimum
-                {
+                // Only a real pause can commit a live utterance. A quiet tail
+                // across the WAV boundary needs no additional transcription.
+                let has_voice = gate.samples.len() > gate.quiet;
+                if (!gate.controlled || pause) && (rolled || has_voice) && voiced >= minimum {
+                    if !has_voice {
+                        gate.samples.clear();
+                    }
                     events
-                        .emit(Segment::Commit(std::mem::take(&mut gate.samples)))
+                        .emit(Segment::Upload {
+                            samples: std::mem::take(&mut gate.samples),
+                            finish: true,
+                        })
                         .await?;
-                } else if speculative {
+                } else if speculative || rolled {
                     events.emit(Segment::Retract).await?;
                 }
                 gate.samples.clear();
                 speculative = false;
-                if pause {
-                    overflow = false;
-                }
+                rolled = false;
+                extended = false;
+                previous_tail.clear();
             } else if !speculative
-                && !overflow
-                && gate.quiet >= early
+                && local
+                && early < silence
+                && gate.quiet >= early.max(1)
                 && voiced >= minimum
                 && gate.samples.len() > gate.quiet
             {
@@ -344,21 +452,26 @@ fn continuous(mut segments: Output<Segment>) -> Output<Segment> {
 
 impl Speech for Transcriber {
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
-        let mut policy = super::POLICY.try_with(|slot| slot.take()).ok().flatten();
-        let pcm = match policy.as_mut().and_then(|p| p.local_only.take()) {
-            Some(local) if self.local => local,
-            Some(_) => {
-                return futures::stream::once(async {
-                    Err(ModelError::Config(
-                        "Wake words require local transcription".into(),
-                    ))
-                })
-                .boxed();
-            }
-            None => pcm,
-        };
+        super::capture(ctx, pcm, self.local, |ctx, pcm, policy| {
+            self.recognize(ctx, pcm, policy)
+        })
+    }
+}
+
+impl Transcriber {
+    fn recognize(
+        &self,
+        ctx: Ctx,
+        pcm: Input<Pcm>,
+        policy: Option<super::CapturePolicy>,
+    ) -> Output<SpeechEvent> {
         let controlled = policy.is_some();
-        let chunks = segments(ctx.clone(), pcm, policy);
+        let free = self.local
+            && self
+                .billing
+                .route()
+                .is_none_or(|r| matches!(r.tariff, None | Some(crate::models::Tariff::FreeLocal)));
+        let chunks = segments(ctx.clone(), pcm, policy, free);
         let mut chunks = if controlled {
             continuous(chunks)
         } else {
@@ -366,50 +479,66 @@ impl Speech for Transcriber {
         };
         let client = self.clone();
         output(ctx.clone(), move |events| async move {
-            let request = |samples: Pcm| {
-                let client = client.clone();
-                let request_ctx = ctx.clone();
-                output(ctx.clone(), move |events| async move {
-                    client.transcribe(&request_ctx, &samples, &events).await
-                })
+            let request = |samples, preview: bool| {
+                client
+                    .transcribe(&ctx, samples, preview.then_some(&events), controlled)
+                    .boxed()
             };
-            // Each speculative stream owns one revision. Dropping it cancels
-            // the HTTP request and discards its buffered deltas together.
-            let mut active: Option<Output<SpeechEvent>> = None;
-            let mut text = None;
+            // Dropping this single speculative future cancels its HTTP request.
+            let mut active = None;
+            let mut text: Option<String> = None;
+            let mut prefix = String::new();
+            let mut discard = false;
             loop {
                 tokio::select! {
                     biased;
                     chunk = chunks.next() => match chunk.transpose()? {
                         None => return Ok(()),
                         Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
-                        Some(Segment::Early(samples)) => active = Some(request(samples)),
+                        Some(Segment::Early(samples)) => {
+                            if !discard { active = Some(request(samples, prefix.is_empty())); }
+                        }
                         Some(Segment::Retract) => {
                             active = None;
                             text = None;
                             events.emit(SpeechEvent::Partial(String::new())).await?;
                         }
-                        Some(Segment::Commit(samples)) => {
+                        Some(Segment::Upload { samples, finish }) => {
                             if let Some(done) = text.take() {
-                                events.emit(SpeechEvent::Final(done)).await?;
-                                events.emit(SpeechEvent::SpeechEnded).await?;
-                            } else {
-                                let mut committed = active.take().unwrap_or_else(|| request(samples));
-                                while let Some(event) = committed.next().await {
-                                    events.emit(event?).await?;
+                                append_segment(&mut prefix, &done);
+                            } else if !discard && !samples.is_empty() {
+                                let show_preview = finish && prefix.is_empty();
+                                let upload = active.take().unwrap_or_else(|| request(samples, show_preview));
+                                match upload.await {
+                                    Ok(done) => append_segment(&mut prefix, &done),
+                                    Err(ModelError::DeadlineExceeded) if controlled => {
+                                        // A missing segment invalidates the whole command.
+                                        // Keep draining the same mic through its next pause.
+                                        tracing::warn!("Speech upload timed out, dropping incomplete utterance");
+                                        prefix.clear();
+                                        discard = true;
+                                    }
+                                    Err(error) => return Err(error),
                                 }
+                            }
+                            if finish {
+                                if !discard {
+                                    events.emit(SpeechEvent::Final(std::mem::take(&mut prefix))).await?;
+                                }
+                                discard = false;
+                                events.emit(SpeechEvent::SpeechEnded).await?;
                             }
                         }
                     },
-                    result = async { active.as_mut().unwrap().next().await }, if active.is_some() => match result {
-                        Some(Ok(SpeechEvent::Final(done))) => {
-                            active = None;
-                            events.emit(SpeechEvent::Partial(done.clone())).await?;
+                    result = async { active.as_mut().unwrap().await }, if active.is_some() => {
+                        active = None;
+                        // Retry a failed speculative upload only at commit.
+                        if let Ok(done) = result {
+                            let mut hypothesis = preview(&prefix);
+                            append_segment(&mut hypothesis, &done);
+                            events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
                             text = Some(done);
                         }
-                        Some(Ok(partial)) => events.emit(partial).await?,
-                        // Retry a failed speculative upload only at commit.
-                        Some(Err(_)) | None => active = None,
                     }
                 }
             }

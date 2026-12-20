@@ -121,6 +121,38 @@ pub(super) struct Renderer {
     pub(super) fonts: FontSystem,
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
+    recording_type: Option<RecordingType>,
+}
+
+#[derive(Clone, Copy)]
+struct RecordingType {
+    scale: f32,
+    label: &'static str,
+    label_width: u32,
+    digit: f32,
+    colon: f32,
+}
+
+impl RecordingType {
+    fn measure(fonts: &mut FontSystem, scale: f32, label: &'static str) -> Self {
+        let size = scale * 12. / 14.;
+        let label_width = measure_text(fonts, label, None, size, Weight::SEMIBOLD).0;
+        // Reserve the 00:00 run once. Some system sans faces have proportional
+        // figures, so give every digit the widest advance in that face.
+        let sample = wrap_text(fonts, "00:00\n0123456789\n:", None, size, Weight::MEDIUM);
+        let mut runs = sample.layout_runs();
+        let width = runs.next().map_or(0., |run| run.line_w);
+        let digits = runs.next().into_iter().flat_map(|run| run.glyphs);
+        let colon = runs.next().map_or(0., |run| run.line_w);
+        let digit = digits.fold((width - colon) / 4., |w, g| w.max(g.w));
+        Self {
+            scale,
+            label,
+            label_width,
+            digit,
+            colon,
+        }
+    }
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -215,7 +247,7 @@ pub(super) fn draw_text(
     text: &str,
     color: Color,
     style: (f32, Weight, Align),
-    editing: bool,
+    keep_end: bool,
 ) -> i32 {
     if b.width == 0 || b.height == 0 || text.is_empty() {
         return 0;
@@ -225,7 +257,7 @@ pub(super) fn draw_text(
     buffer.set_size(Some(b.width as f32), Some(b.height as f32));
     buffer.set_wrap(Wrap::None);
     let limit = EllipsizeHeightLimit::Lines(1);
-    buffer.set_ellipsize(if editing {
+    buffer.set_ellipsize(if keep_end {
         Ellipsize::Start(limit)
     } else {
         Ellipsize::End(limit)
@@ -320,6 +352,7 @@ impl Renderer {
             fonts: font_system(),
             cache: SwashCache::new(),
             displays: vec![],
+            recording_type: None,
         }
     }
 
@@ -330,7 +363,7 @@ impl Renderer {
         text: &str,
         color: Color,
         style: (f32, Weight, Align),
-        editing: bool,
+        keep_end: bool,
     ) -> i32 {
         draw_text(
             (&mut self.fonts, &mut self.cache),
@@ -339,7 +372,7 @@ impl Renderer {
             text,
             color,
             style,
-            editing,
+            keep_end,
         )
     }
 
@@ -669,6 +702,91 @@ impl Renderer {
         Ok(canvas)
     }
 
+    fn recording_mark(
+        &mut self,
+        p: &mut Pixmap,
+        layout: &PillLayout,
+        mark: &layout::RecordingMark,
+    ) {
+        let s = layout.scale;
+        let px = |n: f32| (n * s).round() as u32;
+        let label = I18nCatalog::new(layout.locale)
+            .text(MsgKey::RecActive)
+            .trim_end_matches("{elapsed}")
+            .trim_end();
+        let metrics = match self.recording_type {
+            Some(m) if m.scale == s && m.label == label => m,
+            _ => {
+                let m = RecordingType::measure(&mut self.fonts, s, label);
+                self.recording_type = Some(m);
+                m
+            }
+        };
+        let (x, y) = if let Some(card) = &layout.card {
+            let summary = card.summary;
+            let bottom = summary.y as f32 + summary.height as f32 - card.overflow as f32;
+            (
+                summary.x as f32 + summary.width as f32 + 12. * s,
+                (summary.y as f32 + 10. * s).min(bottom - 8. * s),
+            )
+        } else {
+            (21. * s, p.height() as f32 - 13. * s)
+        };
+        if mark.paused {
+            for dx in [-2., 2.] {
+                let x = x + dx * s;
+                stroke(
+                    p,
+                    &line_path((x, y - 3. * s), (x, y + 3. * s)).unwrap(),
+                    AMBER,
+                    2. * s,
+                );
+            }
+        } else {
+            fill(p, &PathBuilder::from_circle(x, y, 4. * s).unwrap(), ACCENT);
+        }
+        let mut cell = Rect {
+            x: if layout.card.is_some() {
+                (x + 10. * s).round() as i32
+            } else {
+                layout.status.x
+            },
+            y: (y - 8. * s).round() as i32,
+            width: metrics.label_width,
+            height: px(16.),
+        };
+        let mut left = cell.x as f32;
+        if layout.card.is_none() {
+            self.text(
+                p,
+                cell,
+                label,
+                INK,
+                (12. * s, Weight::SEMIBOLD, Align::Left),
+                false,
+            );
+            left += cell.width as f32 + 4. * s;
+        }
+        for (i, byte) in mark.elapsed.bytes().enumerate() {
+            let advance = if byte == b':' {
+                metrics.colon
+            } else {
+                metrics.digit
+            };
+            cell.x = left.round() as i32;
+            cell.width = advance.ceil() as u32;
+            self.text(
+                p,
+                cell,
+                &mark.elapsed[i..i + 1],
+                MUTED,
+                (12. * s, Weight::MEDIUM, Align::Center),
+                false,
+            );
+            left += advance;
+        }
+    }
+
     pub(super) fn pill(
         &mut self,
         state: &PillState,
@@ -784,13 +902,14 @@ impl Renderer {
                 }
             }
         } else {
-            let (x, y) = (21. * s, p.height() as f32 / 2.);
+            let (x, y) = (21. * s, layout.status.height as f32 / 2.);
+            let center = p.height() as f32 / 2.;
             let segment = |p: &mut Pixmap, a, b, color, width| {
                 if let Some(path) = line_path(a, b) {
                     stroke(p, &path, color, width * s);
                 }
             };
-            let pencil = |p: &mut Pixmap, x: f32| {
+            let pencil = |p: &mut Pixmap, x: f32, y: f32| {
                 segment(
                     p,
                     (x - 5. * s, y + 5. * s),
@@ -808,7 +927,7 @@ impl Renderer {
             };
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
-                    pencil(&mut p, x);
+                    pencil(&mut p, x, y);
                     let pending = command.is_empty();
                     let width = self.text(
                         &mut p,
@@ -834,7 +953,7 @@ impl Renderer {
                         p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
                     }
                 } else {
-                    pencil(&mut p, r.x as f32 + r.width as f32 / 2.);
+                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                 }
             }
             let key = match state {
@@ -887,6 +1006,7 @@ impl Renderer {
                     }
                     if let Some(r) = layout.resume {
                         let cx = r.x as f32 + r.width as f32 / 2.;
+                        let y = center;
                         let mut triangle = PathBuilder::new();
                         triangle.move_to(cx - 4. * s, y - 6. * s);
                         triangle.line_to(cx + 6. * s, y);
@@ -932,7 +1052,16 @@ impl Renderer {
                 }
                 PillState::Editing | PillState::Reviewing(_) => StatusEditing,
             };
-            if *state != PillState::Editing {
+            if *state == PillState::Listening && !layout.muted && !command.is_empty() {
+                self.text(
+                    &mut p,
+                    layout.status,
+                    command,
+                    INK,
+                    (14. * s, Weight::SEMIBOLD, Align::Right),
+                    true,
+                );
+            } else if *state != PillState::Editing {
                 self.wrapped(
                     &mut p,
                     layout.status,
@@ -942,6 +1071,9 @@ impl Renderer {
                     Align::Left,
                 );
             }
+        }
+        if let Some(mark) = &layout.recording {
+            self.recording_mark(&mut p, layout, mark);
         }
         if let Some(b) = layout.stop {
             let square = Rect {
@@ -1244,6 +1376,94 @@ mod tests {
                 }),
             ),
         ]
+    }
+
+    #[test]
+    fn speech_preview_keeps_stop_and_the_spoken_end_at_the_trailing_edge() {
+        let mut renderer = Renderer::new();
+        for (width, scale) in [(1200, 1.), (1200, 1.5), (320, 1.), (220, 1.)] {
+            let host = Rect {
+                x: -800,
+                y: 22,
+                width,
+                height: 600,
+            };
+            let scene = Scene {
+                revision: 0,
+                bounds: host,
+                shapes: vec![],
+                pill: PillState::Listening,
+            };
+            let mut layout = PillLayout::live_with_fonts(
+                &scene,
+                host,
+                HudOptions {
+                    scale: Some(scale),
+                    ..Default::default()
+                },
+                &HudPresentation::None,
+                &mut renderer.fonts,
+            );
+            let rest = layout.clone();
+            let anchor = rest.bounds.x + rest.stop.unwrap().x;
+            let mut previous = rest.bounds.width;
+            for t in [0.25, 0.5, 0.75, 1.] {
+                layout.speech_width(t);
+                let b = layout.bounds;
+                assert_eq!((b.y, b.height), (rest.bounds.y, rest.bounds.height));
+                if width >= 320 {
+                    assert_eq!(b.height, (44. * scale).round() as u32);
+                }
+                assert!(b.x >= host.x && b.width >= previous);
+                assert_eq!(b.x + layout.stop.unwrap().x, anchor);
+                assert_eq!(
+                    b.y + layout.stop.unwrap().y,
+                    rest.bounds.y + rest.stop.unwrap().y
+                );
+                previous = b.width;
+            }
+            assert_eq!(
+                previous,
+                ((448. * scale) as u32).min((width + rest.bounds.width) / 2)
+            );
+            if width == 1200 && scale == 1. {
+                let mut paint =
+                    |text: &str| renderer.pill(&scene.pill, &layout, text, None).unwrap();
+                let short = paint("last");
+                let mic = short.pixel(21, 22).unwrap();
+                assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
+                let text = layout.status;
+                let right = (text.x as u32) + text.width;
+                let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() > 140);
+                assert!(!(text.x as u32..right - 64).any(has_ink));
+                assert!((right - 8..right).any(has_ink));
+                let long = "speech ".repeat(40);
+                let a = paint(&format!("A {long}today"));
+                let b = paint(&format!("B {long}today"));
+                let c = paint(&format!("A {long}later"));
+                assert!(a.data() == b.data());
+                assert!(a.data() != c.data());
+            }
+            layout.speech_width(0.);
+            assert_eq!(layout.bounds, rest.bounds);
+            assert_eq!(layout.status, rest.status);
+            assert_eq!(layout.editor, rest.editor);
+            assert_eq!(layout.stop, rest.stop);
+        }
+    }
+
+    #[test]
+    fn hud_sans_shapes_russian_letters_at_body_and_control_weights() {
+        let mut fonts = font_system();
+        for weight in [Weight::NORMAL, Weight::MEDIUM, Weight::SEMIBOLD] {
+            let text = "ЁёЙйЩщЪъЫы";
+            let buffer = wrap_text(&mut fonts, text, None, 1., weight);
+            let glyphs = buffer.layout_runs().flat_map(|run| run.glyphs);
+            assert_eq!(
+                glyphs.filter(|g| g.glyph_id != 0).count(),
+                text.chars().count()
+            );
+        }
     }
 
     #[test]

@@ -148,8 +148,12 @@ impl AcpClient<'_, '_> {
                 Some("session/update") if current => {
                     let update = &p["update"];
                     match update["sessionUpdate"].as_str() {
-                        Some("agent_message_chunk") => s.progress(&update["content"]["text"]),
-                        Some("tool_call" | "tool_call_update") => s.progress(&update["title"]),
+                        Some("agent_message_chunk") => {
+                            s.progress(&update["content"]["text"]).await?
+                        }
+                        Some("tool_call" | "tool_call_update") => {
+                            s.progress(&update["title"]).await?
+                        }
                         _ => {}
                     }
                 }

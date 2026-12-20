@@ -1,13 +1,13 @@
 //! Resolve only active profiles. The parsed configuration never owns an API key.
-use std::{collections::BTreeMap, env, fmt, fs, path::Path, sync::Arc};
+use std::{collections::BTreeMap, env, fmt, fs, path::Path, sync::Arc, time::Duration};
 
 use futures::{FutureExt, future::BoxFuture};
 use url::Url;
 
 use super::{
-    BrainPlan, Check, Ctx, Decider, DecisionPlan, EnginePresetId, LocalDecider, ModelBundle,
-    ModelCapabilities, ModelError, MotorPlan, NoopDecider, SpeechPlan, Verdict, VerificationPlan,
-    Verify, WireProtocol, aggregate, brain, decider,
+    Brain, BrainEvent, BrainInput, BrainPlan, Check, Ctx, Decider, DecisionPlan, EnginePresetId,
+    Input, LocalDecider, ModelBundle, ModelCapabilities, ModelError, MotorPlan, NoopDecider,
+    Output, SpeechPlan, Verdict, VerificationPlan, Verify, WireProtocol, aggregate, brain, decider,
     exchange::usage::{Billing, SessionMeter},
     motor, speech, verify, wire,
 };
@@ -130,6 +130,8 @@ impl ProfileConfig {
             thinking: None,
             reasoning_effort: None,
             cache: None,
+            timeout_secs: None,
+            vision_max_edge: None,
         }
     }
 
@@ -332,6 +334,31 @@ impl Verify for DisabledVerify {
     }
 }
 
+// Keep the resolved timeout with the bound Brain, independent of the
+// lifetime of its stream and any other role sharing the same provider.
+struct RoutedBrain {
+    client: Arc<dyn Brain>,
+    timeout: Duration,
+}
+
+impl Brain for RoutedBrain {
+    fn turn_timeout(&self) -> Option<Duration> {
+        Some(self.timeout)
+    }
+
+    fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        self.client.retire_session(session_id)
+    }
+
+    fn usage(&self) -> brain::Usage {
+        self.client.usage()
+    }
+
+    fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+        self.client.open(ctx, input)
+    }
+}
+
 struct Selected {
     profile: ProfileConfig,
     key: Option<Secret>,
@@ -434,6 +461,17 @@ pub fn build_models_for_app(
     store: &dyn crate::config::CredentialsStore,
 ) -> Result<ModelBundle, ModelError> {
     super::RoutePlan::resolve(app, &super::Catalog::builtin())?.bind(app, store, None)
+}
+
+impl super::ResolvedRoute {
+    fn same_wire(&self, other: &Self) -> bool {
+        self.provider_name == other.provider_name
+            && self.endpoint == other.endpoint
+            && self.protocol == other.protocol
+            && self.model == other.model
+            && self.timeout_secs == other.timeout_secs
+            && self.vision_max_edge == other.vision_max_edge
+    }
 }
 
 impl super::RoutePlan {
@@ -554,14 +592,14 @@ impl super::RoutePlan {
                 if route.protocol == WireProtocol::Aggregate {
                     select(route)?.gateway.unwrap().with_verify_roi(roi)
                 } else {
-                    // Share the actual wire client. The verifier has already checked
-                    // local evidence, including the distinction between explicit and automatic ROIs.
-                    let client = if let Some((_, shared)) = remote.filter(|(r, _)| *r == route) {
-                        shared
-                    } else {
-                        let adapter = select(route)?;
-                        decider::bind(&adapter.profile, adapter.key(), adapter.billing.clone())?
-                    };
+                    // Reuse the connection pool while settling each role separately.
+                    let client =
+                        if let Some((_, shared)) = remote.filter(|(r, _)| r.same_wire(route)) {
+                            shared.with_billing(Billing::new(route, &meter, &pending))
+                        } else {
+                            let adapter = select(route)?;
+                            decider::bind(&adapter.profile, adapter.key(), adapter.billing.clone())?
+                        };
                     Arc::new(verify::Visual {
                         decider: client,
                         os_first: matches!(self.verify, VerificationPlan::OsThenRemote(_)),
@@ -645,7 +683,7 @@ fn assemble_bundle(
                 | WireProtocol::Aggregate
         )
     );
-    let brain: Arc<dyn super::Brain> = match protocol {
+    let brain: Arc<dyn Brain> = match protocol {
         Some(WireProtocol::Aggregate) => brain_route
             .gateway
             .as_ref()
@@ -677,9 +715,20 @@ fn assemble_bundle(
                 .routed(billing, blocks),
         ),
     };
+    let timeout = brain_route
+        .billing
+        .route()
+        .map(|route| route.timeout_secs)
+        .or(brain_profile.timeout_secs);
     Ok(ModelBundle {
         speech,
-        brain,
+        brain: match timeout {
+            Some(secs) => Arc::new(RoutedBrain {
+                client: brain,
+                timeout: Duration::from_secs(secs),
+            }),
+            None => brain,
+        },
         decider,
         verify,
         motor: match &motor_route.gateway {

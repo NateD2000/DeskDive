@@ -34,6 +34,8 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     };
     (speech::build(&profile, None).unwrap(), listener)
 }
@@ -61,8 +63,13 @@ async fn reply(listener: &TcpListener, streaming: bool, status: &str, json: &str
     } else {
         assert!(!fields.contains("name=\"stream\""));
     }
+    let mime = if json.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
         json.len()
     );
     socket
@@ -556,6 +563,8 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
             thinking: None,
             reasoning_effort: None,
             cache: None,
+            timeout_secs: None,
+            vision_max_edge: None,
         },
         None,
     )
@@ -577,8 +586,13 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
 #[path = "control_support.rs"]
 pub mod support;
 
-#[tokio::test]
-async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
+async fn reviewing(
+    early_asr_ms: u64,
+) -> (
+    deskdive::control::ControlHandle,
+    Arc<support::Harness>,
+    TcpListener,
+) {
     use deskdive::{
         control::*,
         models::{ModelBundle, ModelCapabilities, NoopDecider},
@@ -593,6 +607,7 @@ async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
     });
     let control = start_control(
         ControlConfig {
+            early_asr_ms,
             wake_enabled: true,
             wake_words: vec!["Dive".into()],
             ..support::config()
@@ -625,6 +640,13 @@ async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
         control.status().await.unwrap().state,
         SessionState::Reviewing
     );
+    (control, io, listener)
+}
+
+#[tokio::test]
+async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
+    use deskdive::control::SessionState;
+    let (control, io, listener) = reviewing(250).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2200; 3200], vec![0; 4000]].concat())
         .unwrap();
@@ -671,6 +693,216 @@ async fn microphone_eof_does_not_promote_a_speculative_command() {
         assert!(
             !matches!(event, SpeechEvent::Final(_)),
             "unexpected commit at EOF"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_rollover_preserves_the_tail_and_commits_only_at_a_pause() {
+    for (tail, pause) in [(3200, true), (0, true), (3200, false)] {
+        let (stt, listener) = local_base().await;
+        let mut ctx = context();
+        ctx.deadline = Instant::now() + Duration::from_millis(10);
+        let (mic, pcm) = unbounded();
+        let config = deskdive::control::ControlConfig {
+            early_asr_ms: 600,
+            ..Default::default()
+        };
+        let mut events = speech::open_controlled(stt.as_ref(), ctx, pcm.boxed(), &config);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..1500 {
+            mic.unbounded_send(vec![2200; BLOCK]).unwrap();
+        }
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(SpeechEvent::SpeechStarted)
+        );
+        let server = async {
+            let wav = reply(&listener, true, "200 OK", r#"{"text":"first"}"#).await;
+            assert_eq!(wav, vec![2200; 480_000]);
+            mic.unbounded_send(vec![1800; tail]).unwrap();
+            if pause {
+                mic.unbounded_send(vec![0; 9600]).unwrap();
+                if tail != 0 {
+                    let wav = reply(&listener, true, "200 OK", r#"{"text":"second"}"#).await;
+                    assert_eq!(wav, [vec![1800; tail], vec![0; 9600]].concat());
+                }
+            }
+            drop(mic);
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(server, events.try_collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        if pause {
+            let expected = if tail == 0 { "first" } else { "first second" };
+            assert_eq!(
+                result,
+                [
+                    SpeechEvent::Final(expected.into()),
+                    SpeechEvent::SpeechEnded
+                ]
+            );
+        } else {
+            assert!(!result.iter().any(|e| matches!(e, SpeechEvent::Final(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_deltas_produce_one_latest_preview_and_one_final() {
+    let (stt, listener) = local_base().await;
+    let (mic, pcm) = unbounded();
+    let mut events =
+        speech::open_controlled(stt.as_ref(), context(), pcm.boxed(), &Default::default());
+    mic.unbounded_send([vec![2200; 3200], vec![0; 4000]].concat())
+        .unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::SpeechStarted)
+    );
+    let mut sse = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"词\"}\n\n".repeat(800);
+    let text = "词".repeat(800);
+    sse.push_str(&format!(
+        "data: {{\"type\":\"transcript.text.done\",\"text\":\"{text}\"}}\n\n"
+    ));
+    let (_, event) = tokio::join!(reply(&listener, true, "200 OK", &sse), events.try_next());
+    assert!(
+        matches!(event.unwrap(),Some(SpeechEvent::Partial(ref s)) if s.ends_with('词') && s.chars().count()<=512)
+    );
+    mic.unbounded_send(vec![0; 5600]).unwrap();
+    drop(mic);
+    assert_eq!(
+        events.try_collect::<Vec<_>>().await.unwrap(),
+        [SpeechEvent::Final(text), SpeechEvent::SpeechEnded]
+    );
+}
+
+#[tokio::test]
+async fn raw_pcm_stop_is_a_distinct_event_without_an_owner() {
+    let (stt, _listener) = local_base().await;
+    let clap = [vec![12000; 320], vec![0; 1920]].concat();
+    let pcm = stream::iter([clap.repeat(3)]).boxed();
+    let mut events = speech::open_controlled(stt.as_ref(), context(), pcm, &Default::default());
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::EmergencyStop)
+    );
+}
+
+#[tokio::test]
+async fn local_stop_preempts_a_stalled_committed_upload() {
+    use deskdive::control::SessionState;
+    let (control, io, listener) = reviewing(600).await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send([vec![2400; 3200], vec![0; 9600]].concat())
+        .unwrap();
+    let (_stalled, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let clap = [vec![12000; 320], vec![0; 1920]].concat();
+    mic.unbounded_send(clap.repeat(2)).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+    mic.unbounded_send(clap[..77].to_vec()).unwrap();
+    mic.unbounded_send(clap[77..].to_vec()).unwrap();
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while control.status().await.unwrap().state != SessionState::Terminated {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.brains.lock().unwrap().is_empty());
+}
+
+async fn sidecar_request(listener: &TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+    }
+    assert!(headers.starts_with("POST /turn HTTP"));
+    assert!(headers.contains("content-length: 256000\r\n"));
+    assert!(headers.contains("content-type: application/octet-stream"));
+    assert!(!headers.contains("authorization:"));
+    let mut bytes = vec![0; 256_000];
+    socket.read_exact(&mut bytes).await.unwrap();
+    (socket.into_inner(), bytes)
+}
+
+#[tokio::test]
+async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
+    for response in [Some("0.7"), Some("0.69"), Some("2"), None] {
+        let (stt, listener) = local_base().await;
+        let sidecar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = deskdive::config::SpeechEotConfig {
+            enabled: true,
+            endpoint: Some(format!("http://{}/turn", sidecar.local_addr().unwrap())),
+            threshold: Some(0.7),
+            timeout_ms: Some(150),
+        };
+        let stt = speech::with_eot(stt, Some(&settings)).unwrap();
+        let (mic, pcm) = unbounded();
+        let cfg = deskdive::control::ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            early_asr_ms: 600,
+            ..Default::default()
+        };
+        let mut events = speech::open_controlled(stt.as_ref(), context(), pcm.boxed(), &cfg);
+        mic.unbounded_send([vec![-2200; 3200], vec![0; 9600]].concat())
+            .unwrap();
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(SpeechEvent::SpeechStarted)
+        );
+        let server = async {
+            let (mut socket, bytes) = sidecar_request(&sidecar).await;
+            assert!(bytes[..2 * (128_000 - 12_800)].iter().all(|&b| b == 0));
+            assert_eq!(
+                &bytes[2 * (128_000 - 12_800)..2 * (128_000 - 9600)],
+                (-2200i16).to_le_bytes().repeat(3200)
+            );
+            assert!(bytes[2 * (128_000 - 9600)..].iter().all(|&b| b == 0));
+            if let Some(p) = response {
+                let body = format!("{{\"probability\":{p}}}");
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if response == Some("0.69") {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                        .await
+                        .is_err()
+                );
+                mic.unbounded_send(vec![0; 9600]).unwrap();
+            }
+            reply(&listener, true, "200 OK", r#"{"text":"Dive, hello"}"#).await;
+        };
+        let (_, event) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, events.try_next())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            event.unwrap(),
+            Some(SpeechEvent::Final("Dive, hello".into()))
         );
     }
 }

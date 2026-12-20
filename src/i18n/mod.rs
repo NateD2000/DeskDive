@@ -15,16 +15,18 @@ pub enum Locale {
     Ko,
     Es,
     PtBr,
+    Ru,
 }
 
 impl Locale {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
         Self::Ko,
         Self::Es,
         Self::PtBr,
+        Self::Ru,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -35,6 +37,7 @@ impl Locale {
             Self::Ko => "ko",
             Self::Es => "es",
             Self::PtBr => "pt-BR",
+            Self::Ru => "ru",
         }
     }
 
@@ -46,6 +49,7 @@ impl Locale {
             Self::Ko => "한국어",
             Self::Es => "Español",
             Self::PtBr => "Português (BR)",
+            Self::Ru => "Русский",
         }
     }
 
@@ -57,6 +61,7 @@ impl Locale {
             Self::Ko => "Korean",
             Self::Es => "Spanish",
             Self::PtBr => "Portuguese (BR)",
+            Self::Ru => "Russian",
         }
     }
 
@@ -69,6 +74,7 @@ impl Locale {
             "ko" => Some(Self::Ko),
             "es" => Some(Self::Es),
             "pt" => Some(Self::PtBr),
+            "ru" => Some(Self::Ru),
             _ => None,
         }
     }
@@ -445,6 +451,79 @@ msg_keys! {
     UsageFramesSkipped,
     UsageBytesAvoided,
     UsageDecisionsSaved,
+    // v0.4.x Recording controls & status (17)
+    RecRow,
+    RecStart,
+    RecStop,
+    RecActive,
+    RecOff,
+    RecUnavailable,
+    RecIncludeHud,
+    RecDir,
+    RecDiskLimit,
+    RecDiskLimitOff,
+    RecDiskFull,
+    RecNoFfmpeg,
+    RecProtectedPaused,
+    RecCleanUnsupported,
+    RecNoticeStarted,
+    RecNoticeStopped,
+    RecNoticeFailed,
+    // v0.4.x Watcher passive status (6)
+    WatchRow,
+    WatchIdle,
+    WatchActive,
+    WatchMatched,
+    WatchLocalOnly,
+    WatchUnavailable,
+    // v0.4.x ACP progress & steering (5)
+    UplinkProgress,
+    UplinkSteer,
+    UplinkSteerQueued,
+    UplinkSteerForwarded,
+    UplinkSteerFailed,
+    // v0.4.x Typed doctor & CLI human labels (41)
+    DoctorTitle,
+    DoctorStatusOk,
+    DoctorStatusMissing,
+    DoctorFixPrefix,
+    DoctorCheckDesktop,
+    DoctorCheckDisplay,
+    DoctorCheckDisplayControl,
+    DoctorCheckInputMonitor,
+    DoctorCheckInputInjection,
+    DoctorCheckCaptureExclusion,
+    DoctorCheckHudScale,
+    DoctorCheckMonitor,
+    DoctorCheckCredentials,
+    DoctorCheckEndpoint,
+    DoctorCheckRealtimeAuth,
+    DoctorCheckRecording,
+    DoctorDetailAvailable,
+    DoctorDetailUnavailable,
+    DoctorDetailActive,
+    DoctorDetailPresent,
+    DoctorDetailMissing,
+    DoctorDetailConnected,
+    CliLabelState,
+    CliLabelPid,
+    CliLabelLogs,
+    CliLabelHost,
+    CliLabelPath,
+    CliLabelChanged,
+    CliLabelBackup,
+    CliLabelProfile,
+    CliLabelEntries,
+    CliLabelJob,
+    CliLabelRoute,
+    CliLabelRecording,
+    CliLabelElapsed,
+    CliLabelFile,
+    CliLabelDirectory,
+    CliLabelError,
+    CliLabelDetail,
+    CliLabelYes,
+    CliLabelNo,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -505,8 +584,8 @@ mod tests {
     }
 
     #[test]
-    fn all_326_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 326);
+    fn all_395_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(MsgKey::ALL.len(), 395);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

@@ -117,6 +117,7 @@ impl OpenAiRealtime {
             wire,
             motor,
             true,
+            profile.vision_max_edge,
         ))
     }
 

@@ -29,7 +29,7 @@ pub(super) async fn run(s: &mut Session<'_>, text: String) -> io::Result<Command
             continue;
         }
         match frame["type"].as_str() {
-            Some("progress") => s.progress(&frame["message"]),
+            Some("progress") => s.progress(&frame["message"]).await?,
             Some("finished") => return Ok(serde_json::from_value(frame["outcome"].clone())?),
             _ => return Err(invalid()),
         }
@@ -90,7 +90,9 @@ pub(super) async fn run_codex(s: &mut Session<'_>, text: String) -> io::Result<C
             continue;
         }
         match frame["method"].as_str() {
-            Some("item/agentMessage/delta") if p["turnId"] == turn => s.progress(&p["delta"]),
+            Some("item/agentMessage/delta") if p["turnId"] == turn => {
+                s.progress(&p["delta"]).await?
+            }
             Some("turn/completed") if p["turn"]["id"] == turn => {
                 return Ok(match p["turn"]["status"].as_str() {
                     Some("completed") => CommandOutcome::Completed,

@@ -1,34 +1,34 @@
 # CLI, TUI Console, MCP, and Local ACP Guide
 
-DeskDive `v0.4.0` gives you three interchangeable ways to work: an interactive terminal console (`deskdive ui`), 18 scriptable CLI subcommands (all supporting `--json`), and native MCP / local ACP integrations.
+DeskDive `v0.4.1` gives you three interchangeable ways to work: an interactive terminal console (`deskdive ui`), 19 scriptable CLI subcommands (all supporting `--json`), and native MCP / local ACP integrations.
 
 ## 1. Terminal console (`deskdive ui`)
 
 Run `deskdive ui` in any terminal (works locally and over SSH):
 
 - **First-run wizard** (when no `deskdive.toml` exists yet):
-  1. Choose interface language (auto-selects from your system locale across 6 languages).
+  1. Choose interface language (auto-selects from your system locale across 7 languages, including Russian).
   2. Pick a model provider preset, select an auto-detected local ACP CLI tool, or skip for later.
   3. Choose execution mode (`Standard`, `Confirm all`, `Dry run`) and pacing.
 - **Four console views** (switch with `1`–`4` or `Tab`, exit with `q`):
-  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, active route, execution defaults, and most recent run.
+  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, active route, execution defaults, local recording toggle (`v`), and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
   - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
-  - **`4 System`**: Persistent preferences (language, desktop HUD style/anchor/skin, execution mode, pacing), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
+  - **`4 System`**: Persistent preferences (language, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
 
 ![DeskDive v0.4 terminal console Models view](../assets/deskdive-tui-models.png)
 
-## 2. Full CLI reference (18 commands)
+## 2. Full CLI reference (19 commands)
 
 Every command accepts `--json` for scripting and agent callers, plus `--config <TOML>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--skin`, and `--session <wayland|x11>`.
 
 | Group | Commands | Purpose |
 | --- | --- | --- |
 | **Console & interactive** | `deskdive ui`<br>`deskdive run [--prompt TEXT] [--text-only] [--headless]` | Open the terminal console or start a direct voice/text session. |
-| **Daemon & session** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset` | Manage the single-writer background service and inspect or control the live session. |
+| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, inspect or control the live session, or toggle default-off local screen recording. |
 | **Config & models** | `deskdive config show\|migrate`<br>`deskdive provider list\|add\|edit\|remove\|route\|test`<br>`deskdive credential list\|set\|remove` | Inspect/migrate `deskdive.toml`, wire named providers to roles, test reachability without leaking secrets, and store keys privately via stdin. |
 | **Host integration & MCP** | `deskdive connect <claude-code\|codex\|opencode\|cursor>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless] [--print-config]` | Register/remove DeskDive cleanly in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. |
-| **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel` | List auto-detected local ACP CLI agents, send jobs, or cancel running work. |
+| **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel\|steer\|progress` | List auto-detected local ACP CLI agents, send jobs, steer active jobs, inspect cursor-based progress, or cancel running work. |
 | **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. |
 | **Records & benchmarks** | `deskdive usage [--days N]`<br>`deskdive history [--days N]`<br>`deskdive bench --output <DIR> [--gui]`<br>`deskdive register [--overwrite]` | Summarize token usage and cost, list recorded runs, benchmark capture/models, or register KWin Wayland desktop authorization. |
 

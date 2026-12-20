@@ -6,13 +6,14 @@ use tokio::sync::{Mutex, MutexGuard};
 
 pub use crate::models::catalog::{SessionMeter, SpendReservation};
 use crate::models::{
-    ModelError, ResolvedRoute, Tariff,
+    CapabilityRole, ModelError, ResolvedRoute, Tariff,
     brain::{Usage, UsageMeter, anthropic, ollama},
 };
 
 #[derive(Clone, Default)]
 pub(in crate::models) struct Billing(Option<Arc<Account>>);
 
+#[derive(Clone)]
 struct Account {
     route: ResolvedRoute,
     meter: SessionMeter,
@@ -34,6 +35,17 @@ impl Billing {
 
     pub(in crate::models) fn route(&self) -> Option<&ResolvedRoute> {
         self.0.as_ref().map(|a| &a.route)
+    }
+
+    // An aggregate connection can serve several roles on the same account.
+    pub(in crate::models) fn for_role(&self, role: CapabilityRole) -> Self {
+        let mut billing = self.clone();
+        if let Some(account) = &mut billing.0
+            && account.route.role != role
+        {
+            Arc::make_mut(account).route.role = role;
+        }
+        billing
     }
 
     pub(in crate::models) fn reserve(&self) -> Result<(), ModelError> {

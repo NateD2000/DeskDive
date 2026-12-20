@@ -11,10 +11,12 @@ use crate::{
     },
     control::{ActionPacing, ExecutionMode, SessionState},
     daemon::{
-        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, RuntimeSettings, RuntimeSettingsPatch,
+        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef, RuntimeSettings,
+        RuntimeSettingsPatch, UplinkCapabilities,
     },
     diagnostics::HudSelfCheck,
     i18n::{I18nCatalog, Locale, MsgKey as K},
+    recording::RecordingState,
     telemetry::{
         HistoryRecord, JsonlLedger, UsageSummary,
         history::{HistoryAction, HistoryDescriptor, HistoryDisposition},
@@ -621,13 +623,51 @@ struct Activity {
 enum SystemPage {
     #[default]
     Preferences,
+    Recording,
     Memory,
     Diagnostics,
+}
+
+// The daemon owns one active external job. Keep the cursor, text entry and
+// delivery acknowledgement scoped to its identity, shared by both views.
+struct UplinkJob {
+    name: String,
+    job_ref: JobRef,
+    capabilities: UplinkCapabilities,
+    cursor: u64,
+    latest: Option<String>,
+    draft: Option<Editor>,
+    sending: bool,
+}
+
+impl UplinkJob {
+    fn render(&self, body: &mut Rows, ui: Ui) {
+        if self.capabilities.progress {
+            let value = ui.safe(self.latest.as_deref().unwrap_or("..."));
+            let label = ui.text(K::UplinkProgress);
+            let room = body.width.saturating_sub(label.width() + 2);
+            let end = if value.width() > room {
+                if ui.plain() { "..." } else { "…" }
+            } else {
+                ""
+            };
+            let visible = prefix(&value, room.saturating_sub(end.width()));
+            body.push(format!("{label}  {visible}{end}"));
+        }
+        if let Some(draft) = &self.draft {
+            body.field(true, ui.text(K::UplinkSteer), "", Some(draft), false, ui);
+            body.focus = Some(body.lines.len() - 1);
+        } else if self.capabilities.steer {
+            let key = if self.sending { "..." } else { "Enter" };
+            body.push(format!("[{key}] {}", ui.text(K::UplinkSteer)));
+        }
+    }
 }
 #[derive(Default)]
 struct System {
     page: SystemPage,
     selected: usize,
+    recording_field: usize,
     picker: Option<(K, usize)>,
     entry: usize,
     editing: Option<Editor>,
@@ -698,6 +738,7 @@ pub struct Console {
     pub history: Vec<HistoryRecord>,
     pub skins: Vec<SkinId>,
     pub notice: Option<K>,
+    uplink: Option<UplinkJob>,
     models: models::Models,
     activity: Activity,
     system: System,
@@ -765,14 +806,16 @@ impl Console {
                 self.live(&mut page);
                 base
             }
-            Tab::Models => self.models.render(&mut page, base),
+            Tab::Models => self.models.render(&mut page, base, self.uplink.as_ref()),
             Tab::Activity => self.activity(&mut page, base),
             Tab::System => self.system(&mut page, base),
         };
         if let Some(message) = self.notice {
             page.notice = page.ui.text(message).into()
         }
-        if self.root() {
+        if self.uplink.as_ref().is_some_and(|job| job.draft.is_some()) {
+            page.hints = EDIT_KEYS.to_vec();
+        } else if self.root() {
             page.hints
                 .extend([("Tab", K::TuiNextView), ("q", K::TuiClose)])
         }
@@ -800,9 +843,17 @@ impl Console {
         {
             let paused = status.session.state == SessionState::Paused;
             body.heading(t(state_key(status.session.state)));
-            body.push(t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string()));
+            let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
+            if let Some(job) = &self.uplink {
+                jobs.push_str("   ");
+                jobs.push_str(&ui.safe(&job.name));
+            }
+            body.push(jobs);
             if status.permission_pending {
                 body.push(t(K::CardAgentPerm))
+            }
+            if let Some(job) = &self.uplink {
+                job.render(body, ui);
             }
             body.blank();
             body.push(format!(
@@ -820,6 +871,21 @@ impl Console {
             } else {
                 K::PanelMicOn
             }));
+            if let Some(state) = status.watch.ui_state() {
+                body.push(format!("{}   {}", t(K::WatchRow), t(state)));
+            }
+            let rec = &status.recording;
+            let mut value = rec.ui_status(t);
+            if rec.is_active()
+                && let Some(dir) = &rec.output_dir
+            {
+                value.push_str(if ui.plain() { " / " } else { " · " });
+                value.push_str(&ui.safe(dir));
+            }
+            body.push(format!("{}   {value}", t(K::RecRow)));
+            if let Some(reason) = rec.ui_notice() {
+                page.notice = t(reason).into();
+            }
             body.blank();
             for (k, label) in [
                 if paused {
@@ -845,6 +911,16 @@ impl Console {
                     _ => "",
                 };
                 body.push(format!("[{k}] {}    {value}", t(label)))
+            }
+            if rec.state != RecordingState::Unavailable {
+                body.push(format!(
+                    "[v] {}",
+                    t(if rec.is_active() {
+                        K::RecStop
+                    } else {
+                        K::RecStart
+                    })
+                ));
             }
         } else {
             match self.connection {
@@ -873,6 +949,7 @@ impl Console {
                 t(K::PanelPacing),
                 t(pacing_key(s.pacing))
             ));
+            body.push(format!("{}    {}", t(K::RecRow), t(K::RecUnavailable)));
             body.blank();
             body.heading(t(K::LiveSavedRoute));
             self.models.saved_route(ui, body);

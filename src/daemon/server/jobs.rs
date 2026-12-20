@@ -17,7 +17,112 @@ pub(super) struct Job {
     cancelling: bool,
 }
 
+const PROGRESS_CAPACITY: usize = 64;
+const RECENT_JOBS: usize = 8;
+
+pub(super) struct JobProgress {
+    id: JobRef,
+    entries: VecDeque<UplinkProgressEntry>,
+    finished: bool,
+}
+
 impl DaemonServer {
+    pub(super) async fn steer(&self, job_ref: JobRef, text: String) -> Response {
+        if text.trim().is_empty() {
+            return Err(Failure::Invalid("empty_prompt"));
+        }
+        // Never hold the job lock across an agent write. Escape can cancel it.
+        let adapter = self
+            .0
+            .job
+            .lock()
+            .await
+            .as_ref()
+            .filter(|job| job.id == job_ref && !job.cancelling)
+            .map(|job| job.adapter.clone())
+            .ok_or(Failure::Invalid("unknown_job"))?;
+        if !matches!(
+            self.control().status().await?.state,
+            SessionState::Ready | SessionState::Listening
+        ) {
+            return Err(Failure::Invalid("session_busy"));
+        }
+        let delivery =
+            match tokio::time::timeout(ipc::IPC_CLIENT_TIMEOUT, adapter.steer(job_ref, text)).await
+            {
+                Ok(Ok(delivery)) => delivery,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(Failure::Invalid("steer_queue_full"));
+                }
+                Ok(Err(e)) if e.kind() != io::ErrorKind::TimedOut => return Err(e.into()),
+                _ => return Ok(IpcResponse::Error {
+                    code: "steer_timeout".into(),
+                    message:
+                        "Steering timed out. Delivery unknown. Check job progress before retrying."
+                            .into(),
+                }),
+            };
+        Ok(IpcResponse::Steered(SteerReceipt { job_ref, delivery }))
+    }
+
+    pub(super) fn progress(
+        &self,
+        job_ref: JobRef,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Response {
+        let history = self.0.progress.lock().unwrap();
+        let job = history
+            .iter()
+            .find(|j| j.id == job_ref)
+            .ok_or(Failure::Invalid("unknown_job"))?;
+        let entries: Vec<_> = job
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > after_seq)
+            .take(limit.unwrap_or(PROGRESS_CAPACITY))
+            .cloned()
+            .collect();
+        let next_cursor = entries.last().map_or(after_seq, |entry| entry.seq);
+        Ok(IpcResponse::UplinkProgress(UplinkProgressPage {
+            job_ref,
+            entries,
+            next_cursor,
+            finished: job.finished
+                && job
+                    .entries
+                    .back()
+                    .is_none_or(|entry| entry.seq <= next_cursor),
+        }))
+    }
+
+    pub(super) fn latest_progress(&self) -> Option<String> {
+        let history = self.0.progress.lock().unwrap();
+        let job = history.back().filter(|j| !j.finished)?;
+        Some(job.entries.back()?.message.clone())
+    }
+
+    fn record_progress(&self, id: JobRef, message: String) {
+        let mut history = self.0.progress.lock().unwrap();
+        let Some(job) = history.back_mut().filter(|j| j.id == id && !j.finished) else {
+            return;
+        };
+        let seq = job.entries.back().map_or(1, |entry| entry.seq + 1);
+        if job.entries.len() == PROGRESS_CAPACITY {
+            job.entries.pop_front();
+        }
+        job.entries.push_back(UplinkProgressEntry {
+            seq,
+            timestamp_ms: std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis() as u64,
+            message,
+        });
+        drop(history);
+        self.publish_panel(None);
+    }
+
     pub(super) async fn uplink_list(&self) -> Vec<UplinkInfo> {
         let current = self.0.job.lock().await;
         self.0
@@ -64,6 +169,17 @@ impl DaemonServer {
             .map(|d| d.events());
         let receipt = adapter.prompt(text).await?;
         let id = receipt.job_ref;
+        {
+            let mut history = self.0.progress.lock().unwrap();
+            if history.len() == RECENT_JOBS {
+                history.pop_front();
+            }
+            history.push_back(JobProgress {
+                id,
+                entries: VecDeque::new(),
+                finished: false,
+            });
+        }
         *current = Some(Job {
             id,
             name,
@@ -133,6 +249,9 @@ impl DaemonServer {
     async fn follow(&self, id: JobRef, adapter: Arc<dyn UplinkAdaptor>) {
         let outcome = loop {
             match adapter.next_event().await {
+                Ok(Some(UplinkEvent::Progress { job_ref, message })) if job_ref == id => {
+                    self.record_progress(id, message);
+                }
                 Ok(Some(UplinkEvent::Permission(request))) if request.job_ref == id => {
                     let mut current = self.0.job.lock().await;
                     let Some(j) = current.as_mut().filter(|j| j.id == id) else {
@@ -160,6 +279,7 @@ impl DaemonServer {
         let mut current = self.0.job.lock().await;
         if current.as_ref().is_some_and(|j| j.id == id) {
             let mut job = current.take().unwrap();
+            self.0.progress.lock().unwrap().back_mut().unwrap().finished = true;
             self.dismiss(&mut job).await;
             self.0.overlay.set_companion_outcome(outcome);
             let finished = job.finished.clone();

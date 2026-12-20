@@ -36,6 +36,8 @@ pub fn profile(adapter: &str, endpoint: Option<String>) -> ProfileConfig {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     }
 }
 

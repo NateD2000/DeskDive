@@ -22,6 +22,7 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("ko-KR", Locale::Ko, "준비됨"),
         ("es-ES", Locale::Es, "Listo"),
         ("pt_BR", Locale::PtBr, "Pronto"),
+        ("ru_RU", Locale::Ru, "Готово"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);
@@ -79,7 +80,13 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
         let ascii = measure_width(&mut fonts, "Allow", 16.);
         let english = I18nCatalog::default().text(MsgKey::ModeGuide);
         let ascii_estimate = english.len() as f32 * 8.;
-        for locale in [Locale::ZhCn, Locale::Ja, Locale::Es, Locale::PtBr] {
+        for locale in [
+            Locale::ZhCn,
+            Locale::Ja,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ] {
             let label = I18nCatalog::new(locale).text(MsgKey::ModeGuide);
             assert!(
                 measure_width(&mut fonts, label, 16.) > ascii_estimate,

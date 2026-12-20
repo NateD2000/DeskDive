@@ -2,22 +2,21 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
+use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use xxhash_rust::xxh3::xxh3_128;
 
 use crate::{
     control::{
         self, Action, ControlError, ControlHandle, ControlStatus, Envelope, SessionState, Update,
     },
     daemon::{DaemonIpc, GrantOwner},
-    desktop::{CaptureRequest, DesktopError, Observation, Rect},
+    desktop::{CaptureRequest, DesktopError, Rect},
     host::{
-        Assessment, Host, HostError, HostObservation, IpcHost, LocalHost, Rejection, ReviewId,
-        SubmissionOutcome,
+        Assessment, Host, HostError, HostObservation, IpcHost, LocalHost, ObserveResult,
+        ObserveToken, Rejection, ReviewId, SubmissionOutcome,
     },
     overlay::OverlayShape,
     ui_copy::ERR_MCP_BLOCKED,
@@ -39,21 +38,11 @@ pub enum McpError {
 
 /// All desktop requests go through the owner. Stdout is reserved for JSON-RPC.
 pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
-    serve_loop(
-        Endpoint::local(host),
-        BufReader::new(io::stdin()),
-        io::stdout(),
-    )
-    .await
+    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
-    serve_loop(
-        Endpoint { host, local: None },
-        BufReader::new(io::stdin()),
-        io::stdout(),
-    )
-    .await
+    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
 }
 
 enum Packet {
@@ -74,7 +63,7 @@ pub async fn serve_rw(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(Endpoint::local(&LocalHost::new(control)), reader, writer).await
+    serve_loop(&LocalHost::new(control), reader, writer).await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -84,36 +73,11 @@ pub async fn serve_rw_over_ipc(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(
-        Endpoint {
-            host: &IpcHost::new(ipc),
-            local: None,
-        },
-        reader,
-        writer,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-struct Endpoint<'a> {
-    host: &'a dyn Host,
-    // The IPC representation is JPEG. Local frames can skip JPEG encoding
-    // entirely for unchanged views.
-    local: Option<&'a LocalHost>,
-}
-
-impl<'a> Endpoint<'a> {
-    fn local(host: &'a LocalHost) -> Self {
-        Self {
-            host,
-            local: Some(host),
-        }
-    }
+    serve_loop(&IpcHost::new(ipc), reader, writer).await
 }
 
 async fn serve_loop(
-    endpoint: Endpoint<'_>,
+    host: &dyn Host,
     mut reader: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
@@ -134,7 +98,7 @@ async fn serve_loop(
         };
         // Keep ordinary requests and responses ordered. A stop must still reach
         // the owner while a slow action or capture is waiting on the same pipe.
-        let active = frame(endpoint, packet, &mut last_view);
+        let active = frame(host, packet, &mut last_view);
         tokio::pin!(active);
         let response = loop {
             tokio::select! {
@@ -144,9 +108,9 @@ async fn serve_loop(
                     if read? == 0 { eof = true; continue; }
                     let mut next = decode(&mut line);
                     if next.calls("session_stop") {
-                        let status = endpoint.host.status().await?;
+                        let status = host.status().await?;
                         if !matches!(status.state, SessionState::Paused | SessionState::Terminated | SessionState::Editing) {
-                            let Some(reply) = frame(endpoint, next, &mut None).await else { continue; };
+                            let Some(reply) = frame(host, next, &mut None).await else { continue; };
                             next = Packet::Response(reply);
                         }
                     }
@@ -179,11 +143,7 @@ fn error(code: i32, message: impl Into<String>) -> Value {
     json!({"code": code, "message": message.into()})
 }
 
-async fn frame(
-    endpoint: Endpoint<'_>,
-    packet: Packet,
-    last: &mut Option<SentView>,
-) -> Option<Value> {
+async fn frame(host: &dyn Host, packet: Packet, last: &mut Option<SentView>) -> Option<Value> {
     let request = match packet {
         Packet::Request(request) => request,
         Packet::Response(response) => return Some(response),
@@ -199,7 +159,7 @@ async fn frame(
     // Notifications carry no id. In particular, never run a fire-and-forget mutation.
     let id = id?;
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-    let response = match dispatch(endpoint, method?, params, last).await {
+    let response = match dispatch(host, method?, params, last).await {
         Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
         Err(error) => json!({"jsonrpc":"2.0", "id":id, "error":error}),
     };
@@ -207,7 +167,7 @@ async fn frame(
 }
 
 async fn dispatch(
-    endpoint: Endpoint<'_>,
+    host: &dyn Host,
     method: &str,
     params: Value,
     last: &mut Option<SentView>,
@@ -228,7 +188,7 @@ async fn dispatch(
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/call" => call(endpoint, params, last).await,
+        "tools/call" => call(host, params, last).await,
         "tools/list" => Ok(json!({"tools":tools()})),
         _ => Err(error(-32601, "Method not found")),
     }
@@ -418,7 +378,7 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 async fn call(
-    endpoint: Endpoint<'_>,
+    host: &dyn Host,
     request: Value,
     last: &mut Option<SentView>,
 ) -> Result<Value, Value> {
@@ -438,9 +398,9 @@ async fn call(
                 return Err(error(-32602, "This tool takes no arguments"));
             }
             if name == "session_stop" {
-                endpoint.host.stop().await.map_err(host_error)?;
+                host.stop().await.map_err(host_error)?;
             }
-            let status = endpoint.host.status().await.map_err(host_error)?;
+            let status = host.status().await.map_err(host_error)?;
             // Never send a local Resume command. A physical stop can arrive
             // even between reading the state and queuing such a command.
             if name == "session_resume" && control::blocked(status.state) {
@@ -452,7 +412,7 @@ async fn call(
         _ => return Err(error(-32602, "Unknown tool")),
     }
 
-    let status = endpoint.host.status().await.map_err(host_error)?;
+    let status = host.status().await.map_err(host_error)?;
     if control::blocked(status.state) {
         return Err(blocked(status.state));
     }
@@ -465,33 +425,37 @@ async fn call(
     };
     let (header, update) = match name {
         "desktop_observe" => {
-            let mut request = capture_params(args)?;
-            if let Some(host) = endpoint.local
-                && request.monitor_id.is_none()
-            {
-                request.monitor_id.clone_from(&host.monitor_id);
-            }
+            let request = capture_params(args)?;
             let capture = CaptureRequest {
                 monitor_id: request.monitor_id.clone(),
-                max_size: if request.roi.is_some() {
-                    None
-                } else {
-                    request.max_size
-                },
+                max_size: request.max_size,
             };
-            if let Some(local) = endpoint.local {
-                let observation = local
-                    .capture(capture, request.roi)
-                    .await
-                    .map_err(host_error)?;
-                return screenshot(envelope(&status), observation, request, last).await;
-            }
-            let obs = endpoint
-                .host
-                .observe(capture, request.roi)
+            let since = last
+                .as_ref()
+                .filter(|view| {
+                    request.since_observation_id == Some(view.id)
+                        && status.observation_id == Some(view.id)
+                })
+                .and_then(|view| view.token.clone());
+            let mut header = envelope(&status);
+            return match host
+                .observe_since(capture, request.roi, since)
                 .await
-                .map_err(host_error)?;
-            return screenshot_encoded(envelope(&status), obs, request, last).await;
+                .map_err(host_error)?
+            {
+                ObserveResult::Full(obs) => screenshot_encoded(header, obs, request, last).await,
+                ObserveResult::Unchanged { observation_id, .. } => {
+                    let view = last
+                        .as_mut()
+                        .ok_or_else(|| error(-32603, "Missing comparison token"))?;
+                    view.id = observation_id;
+                    header.observation_id = Some(observation_id);
+                    Ok(tool_result(
+                        json!({"status":"unchanged","observation_id":observation_id,"envelope":header}),
+                        false,
+                    ))
+                }
+            };
         }
         "desktop_act" => {
             let act: Act = params(args)?;
@@ -522,8 +486,7 @@ async fn call(
             )
         }
     };
-    let outcome = endpoint
-        .host
+    let outcome = host
         .submit(Some(GrantOwner::Mcp), header, update)
         .await
         .map_err(host_error)?;
@@ -599,197 +562,47 @@ fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
 // or borrow the model's or a confirmation prompt's observation history.
 struct SentView {
     id: u64,
-    geometry: Value,
-    digest: u128,
+    token: Option<ObserveToken>,
 }
 
-// Source bounds are virtual pixels. Some capture backends return a smaller
-// raster, so project the two edges separately and include partial pixels.
-fn crop(frame: &RgbaImage, bounds: Rect, roi: Rect, max_size: Option<(u32, u32)>) -> RgbaImage {
-    let axis = |offset: u32, extent: u32, source: u32, pixels: u32| {
-        let scale = |n| u64::from(n) * u64::from(pixels);
-        let start = scale(offset) / u64::from(source);
-        let end = scale(offset + extent).div_ceil(u64::from(source));
-        (start as u32, (end - start) as u32)
-    };
-    let (x, width) = axis(
-        roi.x.abs_diff(bounds.x),
-        roi.width,
-        bounds.width,
-        frame.width(),
-    );
-    let (y, height) = axis(
-        roi.y.abs_diff(bounds.y),
-        roi.height,
-        bounds.height,
-        frame.height(),
-    );
-    let cropped = imageops::crop_imm(frame, x, y, width, height).to_image();
-    if let Some((w, h)) = max_size
-        && (width > w || height > h)
-    {
-        return DynamicImage::ImageRgba8(cropped)
-            .resize(w, h, imageops::FilterType::Triangle)
-            .into_rgba8();
-    }
-    cropped
-}
-
-async fn screenshot(
+async fn screenshot_encoded(
     mut header: Envelope,
-    observation: Observation,
+    mut observation: HostObservation,
     request: Observe,
     last: &mut Option<SentView>,
 ) -> Result<Value, Value> {
+    let id = observation.observation_id;
     let bounds = observation.bounds;
-    let frame = observation.frame;
-    let (width, height) = frame.dimensions();
-    let geometry = json!({
-        "monitor_id": request.monitor_id,
+    let token = observation.take_observe_token();
+    let monitor_id = token
+        .as_ref()
+        .and_then(|t| t.monitor_id.clone())
+        .or(request.monitor_id);
+    let image = observation.image;
+    let ((width, height), data) = tokio::task::spawn_blocking(move || {
+        let dimensions = ImageReader::with_format(std::io::Cursor::new(&image), ImageFormat::Jpeg)
+            .into_dimensions()?;
+        Ok::<_, image::ImageError>((dimensions, STANDARD.encode(image)))
+    })
+    .await
+    .map_err(|_| error(-32603, "Image encoder unavailable"))?
+    .map_err(|err| error(-32603, err.to_string()))?;
+    header.observation_id = Some(id);
+    *last = Some(SentView { id, token });
+    let meta = json!({
+        "monitor_id": monitor_id,
         "max_size": request.max_size,
-        "roi":request.roi,
-        "bounds": observation.bounds,
+        "roi": request.roi,
+        "bounds": bounds,
         "monitors": observation.monitors,
         "active_window": observation.active_window,
         "pointer": observation.pointer,
         "width": width,
         "height": height,
+        "observation_id": id,
+        "envelope": header,
     });
-    let previous = last
-        .as_ref()
-        .filter(|view| {
-            request.since_observation_id == Some(view.id)
-                && header.observation_id == Some(view.id)
-                && view.geometry == geometry
-        })
-        .map(|view| view.digest);
-    let (digest, data) = tokio::task::spawn_blocking(move || {
-        let cropped = request
-            .roi
-            .map(|roi| crop(&frame, bounds, roi, request.max_size));
-        let frame = cropped.as_ref().unwrap_or(&frame);
-        let digest = xxh3_128(frame.as_raw());
-        if previous == Some(digest) {
-            return Ok((digest, None));
-        }
-        let mut jpeg = Vec::new();
-        JpegEncoder::new(&mut jpeg).encode_image(frame)?;
-        Ok::<_, image::ImageError>((digest, Some((frame.dimensions(), STANDARD.encode(jpeg)))))
-    })
-    .await
-    .map_err(|_| error(-32603, "Image encoder unavailable"))?
-    .map_err(|err| error(-32603, err.to_string()))?;
-    let id = observation.observation_id;
-    header.observation_id = Some(id);
-    *last = Some(SentView {
-        id,
-        geometry: geometry.clone(),
-        digest,
-    });
-    let Some(((width, height), data)) = data else {
-        return Ok(tool_result(
-            json!({"status":"unchanged","observation_id":id,"envelope":header}),
-            false,
-        ));
-    };
-    // Omit structuredContent on image-bearing responses: clients such as Codex
-    // CLI serialize structuredContent alone and drop the sibling image block.
-    let mut meta = geometry;
-    meta["width"] = json!(width);
-    meta["height"] = json!(height);
-    meta["observation_id"] = json!(id);
-    meta["envelope"] = json!(header);
-    Ok(json!({
-        "content": [
-            {"type": "text", "text": meta.to_string()},
-            {"type": "image", "mimeType": "image/jpeg", "data": data},
-        ],
-        "isError": false,
-    }))
-}
-
-async fn screenshot_encoded(
-    mut header: Envelope,
-    observation: HostObservation,
-    request: Observe,
-    last: &mut Option<SentView>,
-) -> Result<Value, Value> {
-    let id = observation.observation_id;
-    let bounds = observation.bounds;
-    let image = observation.image;
-    if let Some(roi) = request.roi
-        && (roi.width == 0
-            || roi.height == 0
-            || !bounds.contains(roi.x, roi.y)
-            || roi.width > bounds.width - roi.x.abs_diff(bounds.x)
-            || roi.height > bounds.height - roi.y.abs_diff(bounds.y))
-    {
-        return Err(json!({
-            "code": -32602,
-            "message": "roi must fit inside the display bounds in virtual desktop pixels",
-            "data": {"monitor_id": request.monitor_id, "bounds": bounds}
-        }));
-    }
-    let previous = last
-        .as_ref()
-        .filter(|view| {
-            request.since_observation_id == Some(view.id) && header.observation_id == Some(view.id)
-        })
-        .map(|view| (view.digest, view.geometry.clone()));
-    let (geometry, width, height, digest, data) = tokio::task::spawn_blocking(move || {
-        let frame = image::load_from_memory(&image)?.into_rgba8();
-        let (full_w, full_h) = frame.dimensions();
-        let geometry = json!({
-            "monitor_id": request.monitor_id,
-            "max_size": request.max_size,
-            "roi": request.roi,
-            "bounds": bounds,
-            "monitors": observation.monitors,
-            "active_window": observation.active_window,
-            "pointer": observation.pointer,
-            "width": full_w,
-            "height": full_h,
-        });
-        let cropped = request
-            .roi
-            .map(|roi| crop(&frame, bounds, roi, request.max_size));
-        let target = cropped.as_ref().unwrap_or(&frame);
-        let digest = xxh3_128(target.as_raw());
-        let (w, h) = target.dimensions();
-        if previous.as_ref().is_some_and(|(prev_digest, prev_geom)| {
-            *prev_digest == digest && *prev_geom == geometry
-        }) {
-            return Ok::<_, image::ImageError>((geometry, w, h, digest, None));
-        }
-        let encoded = if cropped.is_some() {
-            let mut jpeg = Vec::new();
-            JpegEncoder::new(&mut jpeg).encode_image(target)?;
-            STANDARD.encode(jpeg)
-        } else {
-            STANDARD.encode(&image)
-        };
-        Ok((geometry, w, h, digest, Some(encoded)))
-    })
-    .await
-    .map_err(|_| error(-32603, "Image encoder unavailable"))?
-    .map_err(|err| error(-32603, err.to_string()))?;
-    header.observation_id = Some(id);
-    *last = Some(SentView {
-        id,
-        geometry: geometry.clone(),
-        digest,
-    });
-    let Some(data) = data else {
-        return Ok(tool_result(
-            json!({"status":"unchanged","observation_id":id,"envelope":header}),
-            false,
-        ));
-    };
-    let mut meta = geometry;
-    meta["width"] = json!(width);
-    meta["height"] = json!(height);
-    meta["observation_id"] = json!(id);
-    meta["envelope"] = json!(header);
+    // Clients such as Codex CLI drop the sibling image if structuredContent is present.
     Ok(json!({
         "content": [
             {"type": "text", "text": meta.to_string()},

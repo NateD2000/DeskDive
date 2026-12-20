@@ -19,9 +19,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{
-    Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelCapabilities, ModelError,
-    Motor, MotorEvent, MotorGoal, MotorStatus, NoopDecider, OsPredicate, Output, Pcm,
-    ProfileConfig, Speech, SpeechEvent, Verdict, Verify,
+    Brain, BrainEvent, BrainInput, CapabilityRole, Check, Ctx, Input, ModelBundle,
+    ModelCapabilities, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, NoopDecider,
+    OsPredicate, Output, Pcm, ProfileConfig, Speech, SpeechEvent, Verdict, Verify,
     brain::{
         MotorMode, Usage, UsageMeter,
         history::{declarations_for_mode, guide_tool},
@@ -65,6 +65,8 @@ pub(super) struct Gateway {
     motor: MotorMode,
     blocks: bool,
     billing: Billing,
+    timeout_secs: Option<u64>,
+    vision_max_edge: u32,
     verify_roi: Option<Rect>,
     transport: Transport,
     model: Option<String>,
@@ -107,6 +109,12 @@ impl Gateway {
         Ok(Arc::new(Gateway {
             motor: MotorMode::Unspecified,
             blocks: false,
+            timeout_secs: profile.timeout_secs,
+            vision_max_edge: billing
+                .route()
+                .and_then(|r| r.vision_max_edge)
+                .or(profile.vision_max_edge)
+                .unwrap_or(u32::MAX),
             billing,
             verify_roi: None,
             transport: Transport::new(endpoint, Some(key), "authorization")?,
@@ -133,7 +141,7 @@ impl Gateway {
     fn exchange<T: Send + 'static, Batch>(
         &self,
         ctx: Ctx,
-        path: &'static str,
+        role: CapabilityRole,
         mut inputs: Input<Result<Value, ModelError>>,
         decode: impl Fn(&Ctx, Value, &mut Corrections) -> Result<Batch, ModelError>
         + Send
@@ -144,9 +152,11 @@ impl Gateway {
         Batch: IntoIterator<Item = T>,
         Batch::IntoIter: Send,
     {
-        let client = self.clone();
+        let mut client = self.clone();
+        client.billing = self.billing.for_role(role);
+        let path = format!("/{}", role.as_str());
         output(ctx.clone(), move |events| async move {
-            let mut declarations = (path == "/brain").then(|| {
+            let mut declarations = (role == CapabilityRole::Brain).then(|| {
                 Value::Array(declarations_for_mode(
                     client.motor,
                     ctx.execution_mode,
@@ -154,7 +164,7 @@ impl Gateway {
                 ))
             });
             let mut request = |input: Value| {
-                if path == "/brain" && input["type"] == "observation" {
+                if role == CapabilityRole::Brain && input["type"] == "observation" {
                     client.usage.record_image();
                 }
                 let mut message = json!({
@@ -174,13 +184,13 @@ impl Gateway {
             // A brain "finished" closes one turn. The gateway can still have
             // more turns queued after the client has finished sending input.
             let mut corrections = Corrections::default();
-            let meter = (path == "/brain").then_some(&client.usage);
+            let meter = (role == CapabilityRole::Brain).then_some(&client.usage);
             let deliver =
                 async |value: Value, corrections: &mut Corrections| -> Result<bool, ModelError> {
                     if value["type"] == "end" {
                         return Ok(true);
                     }
-                    let finished = path == "/motor" && value["type"] == "finished";
+                    let finished = role == CapabilityRole::Motor && value["type"] == "finished";
                     // Decode the complete response before handing off even the first call.
                     let batch = decode(&ctx, value, corrections)?;
                     for event in batch {
@@ -197,15 +207,18 @@ impl Gateway {
                             None => return Ok(()),
                         },
                     };
-                    if path == "/brain" {
+                    if role == CapabilityRole::Brain {
                         corrections.before_send(&ctx, &client.usage)?;
                     }
-                    let mut records =
-                        BoundedWire::start(&ctx, &client.billing, Reports::Gateway(meter), || {
-                            client.transport.post(path).json(&request(input))
-                        })
-                        .await
-                        .map_err(|e| e.error)?;
+                    let mut records = BoundedWire::start(
+                        &ctx,
+                        &client.billing,
+                        client.timeout_secs,
+                        Reports::Gateway(meter),
+                        || client.transport.post(&path).json(&request(input)),
+                    )
+                    .await
+                    .map_err(|e| e.error)?;
                     let mut updates = Vec::new();
                     let mut rejected = false;
                     'records: while let Some(mut value) =
@@ -228,7 +241,7 @@ impl Gateway {
                             }
                             continue;
                         }
-                        if path == "/brain" {
+                        if role == CapabilityRole::Brain {
                             if let Value::Array(items) = &mut value
                                 && !updates.is_empty()
                             {
@@ -281,7 +294,7 @@ impl Gateway {
                 }
             }
 
-            let mut socket = client.transport.connect(path).await?;
+            let mut socket = client.transport.connect(&path).await?;
             let mut sending = true;
             loop {
                 tokio::select! {
@@ -325,8 +338,8 @@ fn read<T: DeserializeOwned>(value: Value) -> Result<T, ModelError> {
     serde_json::from_value(value).map_err(|_| invalid_response())
 }
 
-async fn observation(o: Observation) -> Result<Value, ModelError> {
-    let image = jpeg(o.frame, u32::MAX).await?;
+async fn observation(o: Observation, edge: u32) -> Result<Value, ModelError> {
+    let image = jpeg(o.frame, edge).await?;
     Ok(json!({
         "observation_id":o.observation_id, "bounds":o.bounds, "monitors":o.monitors,
         "active_window":o.active_window, "pointer":o.pointer, "jpeg":image
@@ -335,16 +348,18 @@ async fn observation(o: Observation) -> Result<Value, ModelError> {
 
 impl Speech for Gateway {
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
-        let inputs = pcm.map(|pcm| Ok(json!({"type":"audio","pcm":pcm}))).boxed();
-        self.exchange(ctx, "/speech", inputs, |_, mut value, _| {
-            Ok([match value["type"].as_str() {
-                Some("partial") => SpeechEvent::Partial(read(value["text"].take())?),
-                Some("final") => SpeechEvent::Final(read(value["text"].take())?),
-                Some("audio") => SpeechEvent::Audio(read(value["pcm"].take())?),
-                Some("speech_started") => SpeechEvent::SpeechStarted,
-                Some("speech_ended") => SpeechEvent::SpeechEnded,
-                _ => return Err(invalid_response()),
-            }])
+        crate::models::speech::capture(ctx, pcm, false, |ctx, pcm, _| {
+            let inputs = pcm.map(|pcm| Ok(json!({"type":"audio","pcm":pcm}))).boxed();
+            self.exchange(ctx, CapabilityRole::Speech, inputs, |_, mut value, _| {
+                Ok([match value["type"].as_str() {
+                    Some("partial") => SpeechEvent::Partial(read(value["text"].take())?),
+                    Some("final") => SpeechEvent::Final(read(value["text"].take())?),
+                    Some("audio") => SpeechEvent::Audio(read(value["pcm"].take())?),
+                    Some("speech_started") => SpeechEvent::SpeechStarted,
+                    Some("speech_ended") => SpeechEvent::SpeechEnded,
+                    _ => return Err(invalid_response()),
+                }])
+            })
         })
     }
 }
@@ -355,22 +370,26 @@ impl Brain for Gateway {
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        let inputs = input.then(|input| async move {
+        let edge = self.vision_max_edge;
+        let inputs = input.then(move |input| async move {
             Ok(match input {
                 BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => return Err(invalid_response()),
                 BrainInput::Text(text) => json!({"type":"text","text":text}),
                 BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
                 BrainInput::Observation {observation:o, scene_revision} => json!({
-                    "type":"observation","observation":observation(o).await?,"scene_revision":scene_revision
+                    "type":"observation","observation":observation(o, edge).await?,"scene_revision":scene_revision
                 }),
                 BrainInput::ToolResult{command_id,result} => response(command_id, tool_result(result)),
             })
         }).boxed();
         let motor = self.motor;
         let blocks = self.blocks;
-        self.exchange(ctx, "/brain", inputs, move |ctx, value, corrections| {
-            brain_batch(ctx, motor, blocks, value, corrections)
-        })
+        self.exchange(
+            ctx,
+            CapabilityRole::Brain,
+            inputs,
+            move |ctx, value, corrections| brain_batch(ctx, motor, blocks, value, corrections),
+        )
     }
 }
 
@@ -516,13 +535,14 @@ impl Motor for Gateway {
         goal: MotorGoal,
         observations: Input<Observation>,
     ) -> Output<MotorEvent> {
+        let edge = self.vision_max_edge;
         let inputs = observations
             .then(move |o| {
                 let goal = goal.clone();
-                async move { Ok(json!({"goal":goal,"observation":observation(o).await?})) }
+                async move { Ok(json!({"goal":goal,"observation":observation(o, edge).await?})) }
             })
             .boxed();
-        self.exchange(ctx, "/motor", inputs, |_, mut value, _| {
+        self.exchange(ctx, CapabilityRole::Motor, inputs, |_, mut value, _| {
             let event = match value["type"].as_str() {
                 Some("target") => MotorEvent::Target {
                     observation_id: read(value["observation_id"].take())?,
@@ -567,6 +587,7 @@ impl Verify for Gateway {
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
         let client = self.clone();
         let roi = self.verify_roi;
+        let edge = self.vision_max_edge;
         Box::pin(async move {
             if roi.is_some() || check.target_roi.is_some() {
                 let local = super::motor::cancellable(&ctx, async {
@@ -579,8 +600,8 @@ impl Verify for Gateway {
             }
             let inputs = stream::once(async move {
                 let mut input = json!({
-                    "before": observation(check.before).await?,
-                    "after": observation(check.after).await?,
+                    "before": observation(check.before, edge).await?,
+                    "after": observation(check.after, edge).await?,
                     "expected_effect": check.expected_effect,
                     "stop_condition": check.stop_condition
                 });
@@ -599,7 +620,14 @@ impl Verify for Gateway {
                 Ok(input)
             })
             .boxed();
-            let mut responses = client.exchange(ctx, "/verify", inputs, |_, v, _| Ok([read(v)?]));
+            let mut responses =
+                client.exchange(ctx, CapabilityRole::Verify, inputs, |_, mut v, _| {
+                    // Usage has already settled. The externally tagged Verdict has one key.
+                    if let Some(fields) = v.as_object_mut() {
+                        fields.remove("usage");
+                    }
+                    Ok([read(v)?])
+                });
             responses.try_next().await?.ok_or_else(invalid_response)
         })
     }

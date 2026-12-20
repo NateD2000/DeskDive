@@ -373,11 +373,19 @@ mod tests {
         ])
         .unwrap();
         let desktop = map.bounds(None).unwrap();
-        for (id, expected) in [("main", (152, 230)), ("left", (-1819, -164))] {
+        // #106: the last pixel of a monitor crop uses the same SendInput
+        // coordinate as that pixel on the full desktop, even at a DPI seam.
+        for (id, x, y, expected) in [
+            ("main", 101., 153., (152, 230)),
+            ("left", 101., 153., (-1819, -164)),
+            ("left", 1919., 1079., (-1, 762)),
+            ("main", 0., 0., (0, 0)),
+            ("main", 3839. / 1.5, 2159. / 1.5, (3839, 2159)),
+        ] {
             let local = LogicalPoint {
                 monitor_id: id.into(),
-                x: 101.,
-                y: 153.,
+                x,
+                y,
             };
             for scope in [None, Some(id)] {
                 let point = map.from_logical(scope, &local).unwrap();

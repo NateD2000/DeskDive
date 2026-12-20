@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     config::{
         ProbeStage, ProbeStatus, ProviderProbeResult, default_config_dir,
-        persist::save_runtime_settings_patch,
+        persist::{save_recording_settings, save_runtime_settings_patch},
     },
     control::SessionResetOutcome,
     overlay::{HudOptions, companion::SkinCatalog},
@@ -31,13 +31,15 @@ const ANCHORS: [HudAnchor; 6] = [
     HudAnchor::BottomRight,
 ];
 const STYLES: [HudStyle; 3] = [HudStyle::Pill, HudStyle::Companion, HudStyle::TrayOnly];
-const PREFERENCES: [Hint; 9] = [
+const RECORDING_FIELDS: [K; 3] = [K::RecDir, K::RecIncludeHud, K::RecDiskLimit];
+const PREFERENCES: [Hint; 10] = [
     ("l", K::PanelLanguage),
     ("v", K::HudStyle),
     ("m", K::PanelMode),
     ("c", K::PanelPacing),
     ("k", K::PanelSkin),
     ("a", K::HudAnchor),
+    ("", K::RecRow),
     ("g", K::TabMemory),
     ("h", K::TabDiagnostics),
     ("x", K::PanelResetSession),
@@ -161,6 +163,7 @@ impl Console {
         let b = &mut page.body;
         b.heading(t(match sys.page {
             SystemPage::Preferences => K::TabSettings,
+            SystemPage::Recording => K::RecRow,
             SystemPage::Memory => K::TabMemory,
             SystemPage::Diagnostics => K::TabDiagnostics,
         }));
@@ -172,7 +175,7 @@ impl Console {
                     if matches!(k, K::TabMemory | K::TabDiagnostics) {
                         b.blank()
                     }
-                    let mut label = format!("{key}   {}", t(k));
+                    let mut label = format!("{key:1}   {}", t(k));
                     if let Some(value) = values.get(current) {
                         label.push_str(
                             &" ".repeat(
@@ -201,6 +204,33 @@ impl Console {
                 }
                 page.hints.extend([SELECT, ("h", K::SelfCheckBtn)]);
                 return base;
+            }
+            SystemPage::Recording => {
+                let rec = &self.models.cfg.recording;
+                let unlimited = t(K::RecDiskLimitOff);
+                // All frozen catalogs include the retention note in parentheses.
+                let limit = rec.max_disk_mb.map_or_else(
+                    || unlimited.to_owned(),
+                    |mb| {
+                        let note = unlimited.find(['(', '（']).map_or("", |i| &unlimited[i..]);
+                        format!("{mb} {note}")
+                    },
+                );
+                let values = [
+                    rec.output_dir.as_deref().unwrap_or(t(K::TuiDefault)),
+                    t(if rec.include_hud { K::TuiOn } else { K::TuiOff }),
+                    &limit,
+                ];
+                for (i, key) in RECORDING_FIELDS.into_iter().enumerate() {
+                    let selected = sys.recording_field == i;
+                    let editor = sys.editing.as_ref().filter(|_| selected);
+                    b.field(selected, t(key), values[i], editor, false, ui);
+                }
+                if sys.editing.is_some() {
+                    page.hints.extend(EDIT_KEYS);
+                } else {
+                    page.hints.extend([SELECT, BACK]);
+                }
             }
             SystemPage::Memory => {
                 b.push(format!(
@@ -253,6 +283,10 @@ impl Console {
         &sys.scroll
     }
     pub fn paste(&mut self, text: &str) {
+        if let Some(draft) = self.uplink.as_mut().and_then(|job| job.draft.as_mut()) {
+            draft.insert(text);
+            return;
+        }
         match self.tab {
             Tab::Models => self.models.paste(text),
             Tab::System => {
@@ -265,10 +299,40 @@ impl Console {
     }
     pub fn handle(&mut self, key: KeyCode) -> Action {
         self.notice = None;
+        if let Some(job) = &mut self.uplink
+            && let Some(editor) = &mut job.draft
+        {
+            match key {
+                Esc => job.draft = None,
+                Enter if editor.value.trim().is_empty() => self.notice = Some(K::ModelsRequired),
+                Enter => {
+                    job.sending = true;
+                    let text = job.draft.take().unwrap().value;
+                    return Action::Request(IpcRequest::UplinkSteer {
+                        job_ref: job.job_ref,
+                        text,
+                    });
+                }
+                _ => editor.key(key),
+            }
+            return Action::None;
+        }
         let ui = self.ui();
         let scroll = &self.scroll[self.tab as usize];
         let page = scroll.page.get().max(1);
         if self.root() {
+            if key == Enter
+                && self.connection == Connection::Connected
+                && let Some(job) = &mut self.uplink
+                && job.capabilities.steer
+                && !job.sending
+                && (self.tab == Tab::Live
+                    || (self.tab == Tab::Models
+                        && self.models.selected_uplink() == Some(&job.name)))
+            {
+                job.draft = Some(Editor::default());
+                return Action::None;
+            }
             match key {
                 Char('q') => return Action::Quit,
                 Char(n @ '1'..='4') => {
@@ -335,7 +399,7 @@ impl Console {
                     return Action::StartDaemon;
                 }
                 Connection::Unavailable(_) if key == Char('r') => {
-                    return Action::Request(IpcRequest::Status);
+                    return Action::Request(IpcRequest::StatusCurrent);
                 }
                 Connection::Connected => {
                     let paused = self
@@ -354,6 +418,17 @@ impl Console {
                             ));
                         }
                         Char('x') => return Action::Request(IpcRequest::Stop),
+                        Char('v') => {
+                            if let Some(status) = &self.status
+                                && status.recording.state != RecordingState::Unavailable
+                            {
+                                return Action::Request(if status.recording.is_active() {
+                                    IpcRequest::RecordStop
+                                } else {
+                                    IpcRequest::RecordStart
+                                });
+                            }
+                        }
                         Char('m' | 'c') => {
                             let k = if key == Char('m') {
                                 K::PanelMode
@@ -448,7 +523,72 @@ impl Console {
         }
         self.notice = Some(K::TuiSaved)
     }
+    fn recording_key(&mut self, key: KeyCode, page: usize) {
+        let ui = self.ui();
+        let sys = &mut self.system;
+        if key == Esc {
+            if sys.editing.take().is_none() {
+                sys.page = SystemPage::Preferences;
+            }
+            return;
+        }
+        if key != Enter {
+            if let Some(editor) = &mut sys.editing {
+                editor.key(key);
+            } else {
+                navigate(key, &mut sys.recording_field, RECORDING_FIELDS.len(), page);
+            }
+            return;
+        }
+        let mut next_settings = self.models.cfg.recording.clone();
+        let field = RECORDING_FIELDS[sys.recording_field];
+        if field == K::RecIncludeHud {
+            next_settings.include_hud = !next_settings.include_hud;
+        } else if let Some(editor) = &sys.editing {
+            let value = editor.value.trim();
+            if field == K::RecDir {
+                next_settings.output_dir = (!value.is_empty()).then(|| editor.value.clone());
+            } else if value.is_empty()
+                || value.eq_ignore_ascii_case(ui.text(K::RecOff))
+                || value.eq_ignore_ascii_case(I18nCatalog::new(Locale::En).text(K::RecOff))
+            {
+                next_settings.max_disk_mb = None;
+            } else if let Ok(n) = value.parse::<u64>()
+                && n > 0
+            {
+                next_settings.max_disk_mb = Some(n);
+            } else {
+                self.notice = Some(K::TuiSaveFailed);
+                return;
+            }
+        } else {
+            let value = if field == K::RecDir {
+                next_settings.output_dir.unwrap_or_default()
+            } else {
+                next_settings
+                    .max_disk_mb
+                    .map(|mb| mb.to_string())
+                    .unwrap_or_default()
+            };
+            sys.editing = Some(Editor::new(&value));
+            return;
+        }
+        self.notice = Some(
+            match save_recording_settings(&self.models.path, &next_settings) {
+                Ok(cfg) => {
+                    self.models.cfg.recording = cfg.recording;
+                    sys.editing = None;
+                    K::TuiSaved
+                }
+                Err(_) => K::TuiSaveFailed,
+            },
+        );
+    }
     fn system_key(&mut self, k: KeyCode, page: usize) -> Action {
+        if self.system.page == SystemPage::Recording {
+            self.recording_key(k, page);
+            return Action::None;
+        }
         let connected = self.connection == Connection::Connected;
         let prefs = self.preferences();
         let sys = &mut self.system;
@@ -515,10 +655,11 @@ impl Console {
             } else {
                 prefs
                     .iter()
-                    .find(|(c, _)| k == Char(c.chars().next().unwrap()))
+                    .find(|(c, _)| c.chars().next().map(Char) == Some(k))
             };
             if let Some(&(_, key)) = pref {
                 match key {
+                    K::RecRow => sys.page = SystemPage::Recording,
                     K::TabMemory => {
                         sys.page = SystemPage::Memory;
                         if connected {
@@ -574,9 +715,121 @@ impl Console {
         }
     }
     pub fn receive(&mut self, request: &IpcRequest, result: io::Result<IpcResponse>) {
-        let status = *request == IpcRequest::Status;
+        match request {
+            IpcRequest::UplinkList => {
+                if self.connection != Connection::Connected
+                    || self.status.as_ref().is_none_or(|s| s.active_jobs == 0)
+                {
+                    return;
+                }
+                let Ok(IpcResponse::Uplinks(list)) = result else {
+                    return;
+                };
+                let active = list
+                    .into_iter()
+                    .find_map(|info| Some((info.active_job?, info)));
+                match active {
+                    Some((job_ref, info)) => {
+                        if let Some(job) = &mut self.uplink
+                            && job.job_ref == job_ref
+                        {
+                            job.capabilities = info.capabilities;
+                        } else {
+                            self.uplink = Some(UplinkJob {
+                                name: info.name,
+                                job_ref,
+                                capabilities: info.capabilities,
+                                latest: None,
+                                cursor: 0,
+                                draft: None,
+                                sending: false,
+                            });
+                        }
+                    }
+                    None => self.uplink = None,
+                }
+                return;
+            }
+            IpcRequest::UplinkProgress {
+                job_ref, after_seq, ..
+            } => {
+                if let Some(job) = &mut self.uplink
+                    && job.job_ref == *job_ref
+                    && job.cursor == *after_seq
+                    && let Ok(IpcResponse::UplinkProgress(page)) = result
+                    && page.job_ref == *job_ref
+                    && page.next_cursor >= job.cursor
+                {
+                    if let Some(entry) = page
+                        .entries
+                        .into_iter()
+                        .filter(|entry| entry.seq > job.cursor && !entry.message.trim().is_empty())
+                        .max_by_key(|entry| entry.seq)
+                    {
+                        job.latest = Some(
+                            entry
+                                .message
+                                .chars()
+                                .take(512)
+                                .map(|c| if c.is_control() { ' ' } else { c })
+                                .collect(),
+                        );
+                    }
+                    job.cursor = page.next_cursor;
+                    if page.finished {
+                        job.capabilities.steer = false;
+                        job.draft = None;
+                    }
+                }
+                return;
+            }
+            IpcRequest::UplinkSteer { job_ref, .. } => {
+                if let Some(job) = &mut self.uplink
+                    && job.job_ref == *job_ref
+                {
+                    job.sending = false;
+                }
+                self.notice = Some(match result {
+                    Ok(IpcResponse::Steered(receipt)) if receipt.job_ref == *job_ref => {
+                        receipt.delivery.message()
+                    }
+                    Ok(IpcResponse::Error { code, .. }) if code == "steer_timeout" => {
+                        K::TuiTimedOut
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => K::TuiTimedOut,
+                    _ => K::UplinkSteerFailed,
+                });
+                return;
+            }
+            _ => {}
+        }
+        let status = matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent);
         let failure = match result {
             Ok(IpcResponse::Status(mut data)) if status => {
+                if data.active_jobs == 0
+                    || self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.instance != data.instance)
+                {
+                    self.uplink = None;
+                }
+                if let Some(previous) = &self.status
+                    && (previous.recording.state != data.recording.state
+                        || previous.recording.error_code != data.recording.error_code)
+                    && (self.notice == previous.recording.ui_notice()
+                        || matches!(
+                            self.notice,
+                            Some(
+                                K::RecNoticeStarted
+                                    | K::RecNoticeStopped
+                                    | K::RecUnavailable
+                                    | K::RecNoticeFailed
+                            )
+                        ))
+                {
+                    self.notice = None;
+                }
                 if self
                     .status
                     .as_ref()
@@ -602,10 +855,14 @@ impl Console {
                 "replay_unavailable" => K::ActivityReplayUnavailable,
                 "display_missing" => K::CheckDisplayMissing,
                 "permission_denied" => K::TuiPermissionDenied,
+                _ if matches!(request, IpcRequest::RecordStart | IpcRequest::RecordStop) => {
+                    K::RecNoticeFailed
+                }
                 _ => K::TuiUnavailable,
             },
             Err(e) => match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused if status => {
+                    self.uplink = None;
                     if self.connection != Connection::Starting {
                         self.connection = Connection::Stopped
                     }
@@ -618,6 +875,20 @@ impl Console {
                 _ => K::TuiUnavailable,
             },
             _ if status => K::TuiUnavailable,
+            Ok(IpcResponse::Recording(recording)) => {
+                self.notice = recording.ui_notice().or(match request {
+                    IpcRequest::RecordStart if recording.is_active() => Some(K::RecNoticeStarted),
+                    IpcRequest::RecordStop if recording.state == RecordingState::Idle => {
+                        Some(K::RecNoticeStopped)
+                    }
+                    _ if recording.state == RecordingState::Unavailable => Some(K::RecUnavailable),
+                    _ => None,
+                });
+                if let Some(current) = &mut self.status {
+                    current.recording = recording;
+                }
+                return;
+            }
             Ok(IpcResponse::Settings(settings)) => {
                 if settings.revision >= self.settings.revision {
                     self.settings = settings
@@ -648,6 +919,7 @@ impl Console {
             _ => K::TuiUnavailable,
         };
         if status {
+            self.uplink = None;
             self.connection = Connection::Unavailable(failure)
         } else {
             self.notice = Some(failure)
@@ -656,6 +928,28 @@ impl Console {
     pub async fn send(&mut self, ipc: &dyn DaemonIpc, request: IpcRequest) -> io::Result<()> {
         self.receive(&request, ipc.request(request.clone()).await);
         Ok(())
+    }
+
+    // Ask for one bounded page per status interval while a job is active.
+    // These read replies must not trigger another status refresh.
+    fn uplink_poll(&self, previous: &IpcRequest) -> Option<IpcRequest> {
+        if self.connection != Connection::Connected || self.status.as_ref()?.active_jobs == 0 {
+            return None;
+        }
+        match previous {
+            IpcRequest::StatusCurrent => Some(IpcRequest::UplinkList),
+            IpcRequest::UplinkList => {
+                let job = self.uplink.as_ref()?;
+                job.capabilities
+                    .progress
+                    .then_some(IpcRequest::UplinkProgress {
+                        job_ref: job.job_ref,
+                        after_seq: job.cursor,
+                        limit: Some(32),
+                    })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -847,8 +1141,12 @@ pub async fn run(
     run_with_session(path, hud, None, ipc, ledger).await
 }
 enum Reply {
-    Ipc(IpcRequest, io::Result<IpcResponse>, Option<uuid::Uuid>),
+    Ipc(IpcRequest, Box<io::Result<IpcResponse>>, Option<uuid::Uuid>),
     Process(Action, Output),
+}
+async fn ipc_call(ipc: &dyn DaemonIpc, request: IpcRequest, instance: Option<uuid::Uuid>) -> Reply {
+    let reply = ipc.request(request.clone()).await;
+    Reply::Ipc(request, Box::new(reply), instance)
 }
 pub async fn run_with_session(
     path: &Path,
@@ -910,6 +1208,8 @@ pub async fn run_with_session(
     let mut app = Console::open(path, &root, cfg, &hud);
     let mut jobs = FuturesUnordered::new();
     let mut status_in_flight = false;
+    let mut uplink_in_flight = false;
+    let mut steer_timed_out = false;
     let mut refresh = true;
     let period = Duration::from_secs(1);
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -919,33 +1219,37 @@ pub async fn run_with_session(
         if refresh && !status_in_flight {
             refresh = false;
             status_in_flight = true;
-            jobs.push(
-                async {
-                    Reply::Ipc(
-                        IpcRequest::Status,
-                        ipc.request(IpcRequest::Status).await,
-                        None,
-                    )
-                }
-                .boxed(),
-            );
+            jobs.push(ipc_call(ipc, IpcRequest::StatusCurrent, None).boxed());
             app.activity_refresh(ledger);
         }
-        terminal.draw(|f| app.render(f))?;
+        terminal.draw(|f| {
+            app.render(f);
+            // The job may disappear on the very next poll. Keep the warning until a keypress.
+            if steer_timed_out {
+                let width = f.area().width;
+                let x = margin(width);
+                f.render_widget(
+                    Line::from("Steer delivery unknown. Not retried.")
+                        .style(app.ui().style(false, true)),
+                    Rect::new(x, 1, width.saturating_sub(2 * x), 1),
+                );
+            }
+        })?;
         tokio::select! {
             _=timer.tick()=>refresh=true,
             Some(event)=events.recv()=>{
                 let Some(k)=key(event?,|s|app.paste(s),&restore) else{continue};
+                steer_timed_out = false;
                 let old=app.tab;
                 let action=app.handle(k);
                 if app.tab!=old{app.activity_refresh(ledger)}
                 match action{
                     Action::Quit=>return Ok(()),
                     Action::None=>{}
-                    Action::Request(IpcRequest::Status)=>refresh=true,
+                    Action::Request(IpcRequest::StatusCurrent)=>refresh=true,
                     Action::Request(req)=>{
                         let instance=app.status.as_ref().and_then(|s|s.instance.as_ref().map(|i|i.nonce));
-                        jobs.push(async move {let reply=ipc.request(req.clone()).await;Reply::Ipc(req,reply,instance)}.boxed())
+                        jobs.push(ipc_call(ipc, req, instance).boxed())
                     }
                     _=>{
                         hud.locale=app.settings.locale;hud.anchor=app.settings.hud_anchor;
@@ -957,7 +1261,8 @@ pub async fn run_with_session(
             }
             Some(reply)=jobs.next(),if !jobs.is_empty()=>match reply{
                 Reply::Ipc(req,result,instance)=>{
-                    if req==IpcRequest::Status{
+                    let result = *result;
+                    if req==IpcRequest::StatusCurrent{
                         status_in_flight=false;
                         if app.connection==Connection::Starting{
                             if start_pid.is_none(){continue}
@@ -968,10 +1273,23 @@ pub async fn run_with_session(
                             start_pid=None;
                         }
                     }else{
-                        refresh=true;
+                        if matches!(req, IpcRequest::UplinkList | IpcRequest::UplinkProgress { .. }) {
+                            uplink_in_flight = false;
+                        } else {
+                            refresh = true;
+                        }
                         if instance!=app.status.as_ref().and_then(|s|s.instance.as_ref().map(|i|i.nonce)){continue}
                     }
+                    let poll = !uplink_in_flight && matches!(result, Ok(IpcResponse::Status(_) | IpcResponse::Uplinks(_)));
                     app.receive(&req,result);
+                    if matches!(req, IpcRequest::UplinkSteer { .. }) {
+                        steer_timed_out = app.notice == Some(K::TuiTimedOut);
+                    }
+                    if poll && let Some(next) = app.uplink_poll(&req) {
+                        let instance = app.status.as_ref().and_then(|s| s.instance.as_ref().map(|i| i.nonce));
+                        uplink_in_flight = true;
+                        jobs.push(ipc_call(ipc, next, instance).boxed());
+                    }
                 }
                 Reply::Process(action,result)=>match action{
                     Action::StartDaemon=>{
@@ -1027,12 +1345,12 @@ async fn probe_subprocess_passes_only_route_selectors_and_decodes_failure_latenc
     app.handle(Home);
     app.models.probe_result(name, role, result);
     let mut page = Page::new(app.ui(), 60);
-    app.models.render(&mut page, &app.scroll[1]);
+    app.models.render(&mut page, &app.scroll[1], None);
     assert!(!page.notice.contains("17 ms"));
     for _ in 0..4 {
         app.handle(Down);
     }
-    app.models.render(&mut page, &app.scroll[1]);
+    app.models.render(&mut page, &app.scroll[1], None);
     assert!(
         page.notice.contains("17 ms") && page.notice.contains(app.ui().text(K::ProbeAuthRequired))
     );

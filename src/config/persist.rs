@@ -1,5 +1,7 @@
 //! Atomic non-destructive config persistence for runtime settings.
-use super::{AppConfig, ModelEdit, ProviderConfig, RoleRoute, credentials, looks_secret};
+use super::{
+    AppConfig, ModelEdit, ProviderConfig, RecordingSettings, RoleRoute, credentials, looks_secret,
+};
 use crate::daemon::{RuntimeSettings, RuntimeSettingsPatch};
 use std::{fs, io, path::Path};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -316,6 +318,71 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
     Ok(updated)
 }
 
+/// Persist operator recording settings without rewriting untouched sections or comments.
+pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io::Result<AppConfig> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let _guard = credentials::lock(path)?;
+    let source = match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
+        other => other?,
+    };
+    let mut doc = source
+        .parse::<DocumentMut>()
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if !super::is_v1(&doc) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Run `deskdive config migrate --preview` before editing legacy configuration",
+        ));
+    }
+    AppConfig::from_toml_str(&source)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let table = doc
+        .entry("recording")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(io::ErrorKind::InvalidData)?;
+    match settings.output_dir.as_deref() {
+        Some(dir) => {
+            let mut value = Value::from(dir);
+            if let Some(old) = table.get("output_dir").and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            table.insert("output_dir", Item::Value(value));
+        }
+        None => {
+            table.remove("output_dir");
+        }
+    }
+    {
+        let mut value = Value::from(settings.include_hud);
+        if let Some(old) = table.get("include_hud").and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        table.insert("include_hud", Item::Value(value));
+    }
+    match settings.max_disk_mb {
+        Some(limit) => {
+            let mut value =
+                Value::from(i64::try_from(limit).map_err(|_| io::ErrorKind::InvalidInput)?);
+            if let Some(old) = table.get("max_disk_mb").and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            table.insert("max_disk_mb", Item::Value(value));
+        }
+        None => {
+            table.remove("max_disk_mb");
+        }
+    }
+    let output = doc.to_string();
+    let updated = AppConfig::from_toml_str(&output)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    credentials::replace(path, output.as_bytes())?;
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +536,36 @@ mod tests {
                 assert!(saved.contains(&line.replace("adapter", "kind")), "{saved}");
             }
         }
+    }
+
+    #[test]
+    fn recording_settings_save_preserves_comments_and_removes_cleared_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = "# top comment\nversion = 1\n[routing]\nbrain = 'disabled'\n# keep recording note\n[recording]\noutput_dir = '/tmp/old-rec' # path\ninclude_hud = true # overlay\nmax_disk_mb = 512 # cap\n";
+        fs::write(&path, source).unwrap();
+        let saved = save_recording_settings(
+            &path,
+            &RecordingSettings {
+                output_dir: None,
+                include_hud: false,
+                max_disk_mb: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved.recording,
+            RecordingSettings {
+                output_dir: None,
+                include_hud: false,
+                max_disk_mb: None,
+            }
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"));
+        assert!(text.contains("# keep recording note"));
+        assert!(text.contains("# overlay"));
+        assert!(!text.contains("output_dir"));
+        assert!(!text.contains("max_disk_mb"));
     }
 }

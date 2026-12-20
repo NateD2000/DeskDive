@@ -99,7 +99,11 @@ fn screen(id: u64) -> Observation {
 }
 
 async fn read_request(listener: &TcpListener, role: &str) -> (TcpStream, String, Vec<u8>) {
-    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    read_request_on(listener.accept().await.unwrap().0, role).await
+}
+
+async fn read_request_on(socket: TcpStream, role: &str) -> (TcpStream, String, Vec<u8>) {
+    let mut socket = BufReader::new(socket);
     let mut header = String::new();
     while !header.ends_with("\r\n\r\n") {
         assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
@@ -270,7 +274,7 @@ endpoint = "http://{}/v1"
 async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile: ProfileConfig = toml::from_str(&format!(
-        "adapter='aggregate'\nendpoint='http://{}/v1/'",
+        "adapter='aggregate'\nvision_max_edge=4\nendpoint='http://{}/v1/'",
         listener.local_addr().unwrap()
     ))
     .unwrap();
@@ -286,6 +290,14 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
         assert_eq!(speech["pcm"], serde_json::json!([42, -123]));
         let image = serve(&listener, "brain", "test-token", "").await;
         assert_eq!(image["type"], "observation");
+        let check_image = |value: &Value| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let bytes = STANDARD.decode(value["jpeg"].as_str().unwrap()).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((image.width(), image.height()), (4, 2));
+            assert_eq!(value["bounds"]["width"], 8);
+        };
+        check_image(&image["observation"]);
         let brain = serve(
             &listener,
             "brain",
@@ -304,6 +316,7 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
         )
         .await;
         assert_eq!(motor["observation"]["observation_id"], 9);
+        check_image(&motor["observation"]);
         assert_eq!(motor["goal"]["locate"]["query"]["query"], "button");
         let check = serve(
             &listener,
@@ -314,6 +327,8 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
         .await;
         assert_eq!(check["before"]["observation_id"], 9);
         assert_eq!(check["after"]["observation_id"], 10);
+        check_image(&check["before"]);
+        check_image(&check["after"]);
         assert!(check.get("predicate").is_none());
         assert!(!check.to_string().contains("987654321"));
     });
@@ -2351,10 +2366,152 @@ fn metered_routes(
 }
 
 #[tokio::test]
+async fn matching_decide_and_verify_reuse_one_connection_with_distinct_usage_roles() {
+    use deskdive::models::{AddressabilityVerdict, CapabilityRole, SessionMeter};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = SessionMeter::new(None)
+        .with_usage_sink(Arc::new(move |event| tx.send(event.role).unwrap()));
+    let bundle = metered_routes(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        meter,
+    );
+    let server = async {
+        let (mut socket, _, _) = read_request(&listener, "chat/completions").await;
+        let reply = r#"{"verdict":"ignore","usage":{"input_tokens":2}}"#;
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        ).as_bytes()).await.unwrap();
+        let (socket, _, _) = tokio::select! {
+            request = read_request_on(socket, "chat/completions") => request,
+            _ = listener.accept() => panic!("Verify opened a second connection"),
+        };
+        respond(
+            socket,
+            "application/json",
+            r#"{"verdict":"confirmed","reason":"Done","usage":{"input_tokens":3}}"#,
+        )
+        .await;
+    };
+    let client = async {
+        assert_eq!(
+            bundle
+                .decider
+                .addressability(ctx(), "that one?".into())
+                .await
+                .unwrap(),
+            AddressabilityVerdict::Ignore
+        );
+        let check = Check {
+            before: screen(1),
+            after: screen(2),
+            target_roi: None,
+            predicate: None,
+            expected_effect: "Did File open?".into(),
+            stop_condition: None,
+        };
+        assert!(matches!(
+            bundle.verify.assess(ctx(), check).await.unwrap(),
+            Verdict::Confirmed { .. }
+        ));
+    };
+    tokio::join!(server, client);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [CapabilityRole::Decide, CapabilityRole::Verify]
+    );
+}
+
+#[tokio::test]
+async fn owner_honors_brain_provider_timeout_beyond_the_global_deadline() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        control::{CommandOrigin, CommandOutcome, start_control},
+        desktop::FakeDesktop,
+        models::routing::build_models_for_app,
+        overlay::NoopOverlay,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [control]
+        model_timeout_secs=1
+        [providers.p]
+        kind="openai-compat"
+        endpoint="http://{}/v1"
+        model="gpt-4o"
+        timeout_secs=5
+        [routing]
+        brain="p"
+        "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = build_models_for_app(&app, &EnvFileStore::new(dir.path().join("env"))).unwrap();
+    let control = start_control(
+        (&app).into(),
+        Arc::new(FakeDesktop::new()),
+        Arc::new(NoopOverlay::new()),
+        None,
+        bundle,
+    )
+    .await
+    .unwrap();
+    let server = async {
+        let (socket, _, _) = read_request(&listener, "chat/completions").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        respond(
+            socket,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"hello"}}]}"#,
+        )
+        .await;
+    };
+    let command = control.command_with_origin(CommandOrigin::Cli, "describe the display".into());
+    let (_, outcome) = tokio::join!(server, command);
+    assert_eq!(outcome.unwrap(), CommandOutcome::Completed);
+    control.stop().await.unwrap();
+}
+
+#[test]
+fn wake_enabled_eot_accepts_only_loopback_hosts() {
+    use deskdive::config::AppConfig;
+    let parse = |host: &str, wake: bool| {
+        AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [routing]
+            [control]
+            wake_enabled={wake}
+            wake_words=["Dive"]
+            [control.speech_eot]
+            enabled=true
+            endpoint="http://{host}:8000/turn"
+            "#
+        ))
+    };
+    for host in ["localhost", "127.0.0.2", "[::1]"] {
+        parse(host, true).unwrap();
+    }
+    for host in ["192.168.1.5", "speech.local", "[fd00::1]", "example.com"] {
+        assert!(parse(host, true).is_err(), "{host}");
+        parse(host, false).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn every_role_settles_into_the_same_session_before_the_next_attempt() {
     use deskdive::models::{AddressabilityVerdict, SessionMeter};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let meter = SessionMeter::new(Some(25));
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(deskdive::telemetry::JsonlLedger::new(dir.path().into()).unwrap());
+    meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
+        ledger.clone(),
+    ));
     let bundle = metered_routes(
         &format!("http://{}/v1", listener.local_addr().unwrap()),
         meter.clone(),
@@ -2430,6 +2587,15 @@ async fn every_role_settles_into_the_same_session_before_the_next_attempt() {
         Verdict::Confirmed { .. }
     ));
     assert_eq!(meter.known_micro_usd(), 25);
+    let rows = ledger.usage_records(1).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
+        ["speech", "decide", "motor", "verify"]
+    );
+    assert!(rows.iter().all(|r| r.input_tokens == 2
+        && r.text_input_tokens == 0
+        && r.output_tokens == 0
+        && r.micro_usd == Some(5)));
     assert_eq!(bundle.brain.usage().input_tokens, 2);
     let listener = server.await.unwrap();
     tokio::select! {
@@ -2633,6 +2799,8 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     };
     assert!(
         deskdive::models::routing::build_models(&deskdive::models::RoutingConfig {
@@ -2655,4 +2823,215 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         &deskdive::config::EnvFileStore::new(tempfile::tempdir().unwrap().path().join("env")),
     );
     assert!(qwen_ws.is_ok(), "{:?}", qwen_ws.err());
+}
+
+#[test]
+fn auxiliary_ledger_keeps_unknown_prices_distinct_from_free_routes() {
+    use deskdive::{
+        config::ProviderConfig,
+        models::{CapabilityRole, Catalog, SessionMeter, brain::Usage},
+        telemetry::{JsonlLedger, usage::auxiliary_usage_sink},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(JsonlLedger::new(dir.path().into()).unwrap());
+    let meter = SessionMeter::new(None).with_usage_sink(auxiliary_usage_sink(ledger.clone()));
+    for (kind, endpoint) in [
+        ("ollama", "http://localhost:11434"),
+        ("openai-compat", "https://example.invalid/v1"),
+    ] {
+        let provider = ProviderConfig {
+            kind: kind.into(),
+            model: Some("custom/model".into()),
+            endpoint: Some(endpoint.into()),
+            ..Default::default()
+        };
+        let route = Catalog::builtin()
+            .resolve_provider("peer", &provider, CapabilityRole::Decide)
+            .unwrap();
+        meter.settle(
+            &route,
+            &Usage {
+                input_tokens: 12,
+                audio_input_tokens: 3,
+                cached_input_tokens: 2,
+                ..Default::default()
+            },
+        );
+    }
+    let records = ledger.usage_records(1).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].micro_usd, Some(0));
+    assert_eq!(records[1].micro_usd, None);
+    assert!(records.iter().all(|r| r.model == "custom_model"
+        && r.text_input_tokens == 0
+        && r.audio_input_tokens == 3
+        && r.cached_tokens == 2));
+    let summary = ledger.usage_summary(1).unwrap();
+    assert!(summary.has_unknown_pricing);
+    assert_eq!(summary.input_tokens, 24);
+}
+
+#[tokio::test]
+async fn paid_speech_waits_for_commit_and_applies_the_resolved_upload_deadline() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::{Catalog, RoutePlan, speech},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [control]
+        model_timeout_secs=1
+        [providers.p]
+        kind="openai-compat"
+        model="gpt-4o"
+        endpoint="http://{}/v1"
+        [routing]
+        speech="p"
+    "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let bundle = RoutePlan::resolve(&app, &Catalog::builtin())
+        .unwrap()
+        .bind(&app, &EnvFileStore::new(dir.path().join("env")), None)
+        .unwrap();
+    let (mic, pcm) = futures::channel::mpsc::unbounded();
+    let mut events =
+        speech::open_controlled(bundle.speech.as_ref(), ctx(), pcm.boxed(), &(&app).into());
+    mic.unbounded_send([vec![2300; 3200], vec![0; 4000]].concat())
+        .unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::SpeechStarted)
+    );
+    tokio::select! {
+        _ = listener.accept() => panic!("paid speculative upload"),
+        event = events.next() => panic!("unexpected event {event:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+    }
+    mic.unbounded_send(vec![0; 5600]).unwrap();
+    let (_socket, _) = tokio::select! {
+        request = listener.accept() => request.unwrap(),
+        event = events.next() => panic!("unexpected event {event:?}"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(10), events.next()).await,
+        Ok(Some(Ok(SpeechEvent::SpeechEnded)))
+    ));
+    tokio::time::resume();
+    mic.unbounded_send([vec![2300; 3200], vec![0; 9600]].concat())
+        .unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::SpeechStarted)
+    );
+    let server = async {
+        let (mut socket, _, _) = read_request(&listener, "audio/transcriptions").await;
+        let deltas = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"a\"}\n\n".repeat(40);
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{deltas}").as_bytes()).await.unwrap();
+        socket
+    };
+    let (mut socket, preview) = tokio::join!(server, events.try_next());
+    assert_eq!(preview.unwrap(), Some(SpeechEvent::Partial("a".repeat(40))));
+    socket.write_all(b"data: {\"type\":\"transcript.text.delta\",\"delta\":\"b\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"next\"}\n\n").await.unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::Final("next".into()))
+    );
+}
+
+#[tokio::test]
+async fn shared_gateway_settles_the_role_of_each_operation() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::{CapabilityRole, Catalog, RoutePlan, SessionMeter},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [providers.router]
+        kind="aggregate"
+        endpoint="http://{}/v1"
+        api_key_env="CARGO_PKG_NAME"
+        [routing]
+        speech="router"
+        brain="router"
+        verify="router"
+    "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = SessionMeter::new(None)
+        .with_usage_sink(Arc::new(move |event| tx.send(event.role).unwrap()));
+    let models = RoutePlan::resolve(&app, &Catalog::builtin())
+        .unwrap()
+        .bind(
+            &app,
+            &EnvFileStore::new(dir.path().join("env")),
+            Some(meter),
+        )
+        .unwrap();
+    let server = async {
+        for (role, reply) in [
+            (
+                "speech",
+                r#"{"type":"final","text":"hi","usage":{"input_tokens":1}}"#,
+            ),
+            ("brain", r#"{"type":"finished","usage":{"input_tokens":2}}"#),
+            (
+                "verify",
+                r#"{"confirmed":{"reason":"ok"},"usage":{"input_tokens":3}}"#,
+            ),
+        ] {
+            let (socket, _, _) = read_request(&listener, role).await;
+            respond(socket, "application/json", reply).await;
+        }
+    };
+    let client = async {
+        models
+            .speech
+            .open(ctx(), stream::iter([vec![1]]).boxed())
+            .try_next()
+            .await
+            .unwrap();
+        models
+            .brain
+            .open(ctx(), stream::iter([BrainInput::Text("hi".into())]).boxed())
+            .try_next()
+            .await
+            .unwrap();
+        models
+            .verify
+            .assess(
+                ctx(),
+                Check {
+                    before: screen(1),
+                    after: screen(2),
+                    expected_effect: "opened".into(),
+                    stop_condition: None,
+                    predicate: None,
+                    target_roi: None,
+                },
+            )
+            .await
+            .unwrap();
+    };
+    tokio::join!(server, client);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            CapabilityRole::Speech,
+            CapabilityRole::Brain,
+            CapabilityRole::Verify
+        ]
+    );
+    assert_eq!(models.brain.usage().input_tokens, 2);
 }

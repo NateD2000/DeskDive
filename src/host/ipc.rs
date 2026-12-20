@@ -2,7 +2,10 @@ use std::{io, sync::Arc};
 
 use futures::{TryFutureExt, future::BoxFuture};
 
-use super::{Host, HostError, HostObservation, IPC_PROTOCOL_VERSION, SubmissionOutcome};
+use super::{
+    Host, HostError, HostObservation, IPC_PROTOCOL_VERSION, ObserveResult, ObserveToken,
+    SubmissionOutcome, observation::crop,
+};
 use crate::{
     control::{CommandOutcome, ControlStatus, Envelope, GrantOwner, SessionResetOutcome, Update},
     daemon::{DaemonIpc, IpcRequest, IpcResponse},
@@ -37,7 +40,11 @@ impl IpcHost {
     }
 
     async fn request(&self, request: IpcRequest) -> Result<IpcResponse, HostError> {
-        let response = self.ipc.request(request).await.map_err(|e| {
+        self.check_reply(self.ipc.request(request).await).await
+    }
+
+    async fn check_reply(&self, reply: io::Result<IpcResponse>) -> Result<IpcResponse, HostError> {
+        let response = reply.map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 HostError::Unavailable(
                     "IPC request timed out. Outcome unknown. Check status before retrying.".into(),
@@ -62,6 +69,43 @@ impl IpcHost {
             }),
             reply => Ok(reply),
         }
+    }
+
+    async fn legacy_observation(
+        &self,
+        mut request: CaptureRequest,
+        roi: Option<Rect>,
+    ) -> Result<ObserveResult, HostError> {
+        let Some(roi) = roi else {
+            return self.observe(request, None).await.map(ObserveResult::Full);
+        };
+        // ObserveRoi used to validate the crop but send the entire display.
+        // Keep legacy decoding and scaling out of the normal path.
+        let max_size = request.max_size.take();
+        let mut obs = self.observe(request.clone(), Some(roi)).await?;
+        let bounds = obs.bounds;
+        if roi.width == 0
+            || roi.height == 0
+            || !bounds.contains(roi.x, roi.y)
+            || roi.width > bounds.width - roi.x.abs_diff(bounds.x)
+            || roi.height > bounds.height - roi.y.abs_diff(bounds.y)
+        {
+            return Err(crate::control::ControlError::InvalidRoi {
+                monitor_id: request.monitor_id,
+                bounds,
+            }
+            .into());
+        }
+        tokio::task::spawn_blocking(move || {
+            let frame = image::load_from_memory(&obs.image)?.into_rgba8();
+            let cropped = crop(&frame, bounds, roi, max_size);
+            obs.image.clear();
+            image::codecs::jpeg::JpegEncoder::new(&mut obs.image).encode_image(&cropped)?;
+            Ok::<_, image::ImageError>(ObserveResult::Full(obs))
+        })
+        .await
+        .map_err(|_| HostError::Unavailable("capture encode task aborted".into()))?
+        .map_err(|e| HostError::Unavailable(e.to_string()))
     }
 
     /// Session controls and older v2 daemons only acknowledge acceptance.
@@ -114,25 +158,49 @@ impl Host for IpcHost {
                 Some(roi) => IpcRequest::ObserveRoi { request, roi },
                 None => IpcRequest::Observe(request),
             };
-            match self.request(req).await? {
-                IpcResponse::Observation {
+            full_observation(self.request(req).await?)
+        })
+    }
+
+    fn observe_since(
+        &self,
+        request: CaptureRequest,
+        roi: Option<Rect>,
+        since: Option<ObserveToken>,
+    ) -> BoxFuture<'_, Result<ObserveResult, HostError>> {
+        Box::pin(async move {
+            let reply = self
+                .ipc
+                .request(IpcRequest::ObserveSince {
+                    request: request.clone(),
+                    roi,
+                    since,
+                })
+                .await;
+            // Earlier v2 listeners can also close the stream on an unknown variant.
+            // Only this read-only operation can fall back. Never retry a timeout.
+            if matches!(&reply, Ok(IpcResponse::Error { code, .. }) if matches!(code.as_str(), "protocol_mismatch" | "unavailable"))
+                || matches!(&reply, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+            {
+                return self.legacy_observation(request, roi).await;
+            }
+            match self.check_reply(reply).await? {
+                IpcResponse::ObservationUnchanged {
                     observation_id,
                     bounds,
-                    image,
                     monitors,
                     active_window,
                     pointer,
-                } => Ok(HostObservation {
+                    digest,
+                } => Ok(ObserveResult::Unchanged {
                     observation_id,
                     bounds,
-                    image,
                     monitors,
                     active_window,
                     pointer,
+                    digest,
                 }),
-                _ => Err(HostError::Unavailable(
-                    "Unexpected IPC observation response".into(),
-                )),
+                reply => full_observation(reply).map(ObserveResult::Full),
             }
         })
     }
@@ -181,5 +249,28 @@ impl Host for IpcHost {
                 )),
             }
         })
+    }
+}
+
+fn full_observation(reply: IpcResponse) -> Result<HostObservation, HostError> {
+    match reply {
+        IpcResponse::Observation {
+            observation_id,
+            bounds,
+            image,
+            monitors,
+            active_window,
+            pointer,
+        } if !image.is_empty() => Ok(HostObservation {
+            observation_id,
+            bounds,
+            image,
+            monitors,
+            active_window,
+            pointer,
+        }),
+        _ => Err(HostError::Unavailable(
+            "Unexpected IPC observation response".into(),
+        )),
     }
 }

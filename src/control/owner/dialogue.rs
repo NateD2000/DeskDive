@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::frame::TransmittedObservations;
 use crate::models::{
-    AddressabilityVerdict, OutputId, PlaybackKey, TurnAuthority,
+    AddressabilityVerdict, OutputId, PlaybackKey, SPEECH_STOP, TurnAuthority,
     brain::{PromptEpoch, history::SessionMemory},
 };
 
@@ -567,23 +567,13 @@ fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
         .min_by_key(|s| s.len())
 }
 
-// A microphone owns at most one revision. A retraction, a different
-// transcript or the next onset drops both the decision and its token.
-struct AddressCheck {
-    origin: ProposalOrigin,
-    text: String,
-    decision: BoxFuture<'static, bool>,
-    accepted: Option<bool>,
-    committed: bool,
-    _cancel: tokio_util::sync::DropGuard,
-}
-
 pub(super) struct Microphone {
     // One recognizer may outlive a turn. Never rebind a late ASR final to
     // the generation that replaced its onset.
     started_in: Option<u64>,
-    check: Option<AddressCheck>,
+    check: Option<BoxFuture<'static, VoiceInput>>,
     recent: SessionMemory,
+    stop: mpsc::Receiver<Result<SpeechEvent, ModelError>>,
     pub events: Output<SpeechEvent>,
     onset: SpeechOnset,
     _cancel: tokio_util::sync::DropGuard,
@@ -594,30 +584,23 @@ impl Microphone {
         &mut self,
         audio_sink: Option<mpsc::Sender<BrainInput>>,
     ) -> VoiceInput {
-        if let Some(input) = audio_sink {
-            // We are the only producer. Wait for space for this PCM
-            // chunk plus the outstanding tool result and its frame, but do not
-            // let a closed brain channel impersonate microphone EOF.
-            let _ = input.reserve_many(3).await;
-        }
-        if let Some(check) = &mut self.check {
-            if check.accepted.is_none() {
-                tokio::select! {
-                    biased;
-                    accepted = &mut check.decision => check.accepted = Some(accepted),
-                    event = self.events.next(), if !check.committed => return VoiceInput::Raw(event),
+        tokio::select! {
+            biased;
+            Some(cue) = self.stop.recv() => VoiceInput::Raw(Some(cue)),
+            event = async {
+                if let Some(input) = audio_sink {
+                    // Leave room for the outstanding tool result and its frame.
+                    // A closed Brain channel is not microphone EOF.
+                    let _ = input.reserve_many(3).await;
                 }
-            }
-            if check.committed {
-                let check = self.check.take().unwrap();
-                return VoiceInput::Decided {
-                    origin: check.origin,
-                    text: check.text,
-                    accepted: check.accepted == Some(true),
-                };
-            }
+                if let Some(check) = &mut self.check {
+                    let decided = check.await;
+                    self.check = None;
+                    return decided;
+                }
+                VoiceInput::Raw(self.events.next().await)
+            } => event,
         }
-        VoiceInput::Raw(self.events.next().await)
     }
 }
 
@@ -833,13 +816,15 @@ impl Owner {
         }));
     }
 
-    fn stream_context(&self) -> Ctx {
+    fn stream_context(&self, deadline: Instant) -> Ctx {
         let mut ctx = self.context(CancellationToken::new());
         if self.models.capabilities.brain_audio_input || self.config.memory.enabled {
             // The transport takes a fixed Instant. For retained streams only the
             // owner can enforce the renewable turn deadline, so park that timer
             // beyond the session lifetime. Dropping either stream cancels it.
             ctx.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
+        } else {
+            ctx.deadline = deadline;
         }
         ctx
     }
@@ -850,7 +835,7 @@ impl Owner {
             && brain.connected()
         {
             brain.dormant = false;
-            brain.deadline = Some(Instant::now() + self.config.model_timeout);
+            brain.deadline = Some(Instant::now() + self.brain_timeout);
             brain.bind_generation(self.status.generation_id);
         } else {
             self.dialogue = Some(self.open_brain());
@@ -866,12 +851,12 @@ impl Owner {
         let (input, mut rx) = mpsc::channel(128);
         let unread_feedback = Arc::new(AtomicUsize::new(0));
         let feedback_drained = Arc::new(Notify::new());
-        let mut ctx = self.stream_context();
+        let deadline = Instant::now() + self.brain_timeout;
+        let mut ctx = self.stream_context(deadline);
         ctx.memory.snapshot = self.pending_memory.take();
         ctx.command_origin = self.command_origin;
         let authority = TurnAuthority::first(&ctx);
         let cancel = ctx.cancellation_token.clone().drop_guard();
-        let deadline = Instant::now() + self.config.model_timeout;
         let unread = unread_feedback.clone();
         let drained = feedback_drained.clone();
         let inputs = stream::poll_fn(move |cx| {
@@ -967,7 +952,7 @@ impl Owner {
                     return;
                 }
                 self.begin_turn();
-                brain.deadline = Some(Instant::now() + self.config.model_timeout);
+                brain.deadline = Some(Instant::now() + self.brain_timeout);
                 brain.authority.generation_id = self.status.generation_id;
                 self.dialogue = Some(brain);
                 self.speech = microphone;
@@ -1277,7 +1262,7 @@ impl Owner {
                             queued_turn == turn_id && e.command_id == tool.command_id
                         })
                     });
-                    brain.deadline = Some(Instant::now() + self.config.model_timeout);
+                    brain.deadline = Some(Instant::now() + self.brain_timeout);
                     self.cancel_work();
                     self.audio_queue
                         .retain(|(chunk_turn, _)| *chunk_turn != turn_id);
@@ -1447,18 +1432,22 @@ impl Owner {
             })
             .boxed();
         let ctx = self.context(CancellationToken::new());
+        let (signal, stop) = mpsc::channel(1);
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
             check: None,
             recent: SessionMemory::default(),
             onset: SpeechOnset::default(),
-            events: crate::models::speech::open_controlled(
-                self.models.speech.as_ref(),
-                ctx,
-                pcm,
-                &self.config,
-            ),
+            stop,
+            events: SPEECH_STOP.sync_scope(signal, || {
+                crate::models::speech::open_controlled(
+                    self.models.speech.as_ref(),
+                    ctx,
+                    pcm,
+                    &self.config,
+                )
+            }),
         });
         if self.status.state == Ready {
             self.status.state = Listening;
@@ -1473,58 +1462,44 @@ impl Owner {
         self.feedback().send(HudCueKind::Partial(text));
     }
 
-    fn check_address(&mut self, check_text: &str, command_text: String, committed: bool) {
+    fn check_address(&mut self, check_text: String, command_text: String) {
+        if command_text.trim().is_empty() {
+            return;
+        }
         let token = CancellationToken::new();
         let mut ctx = self.context(token.clone());
-        ctx.command_origin = Some(if committed {
-            CommandOrigin::CommittedSpeech
-        } else {
-            CommandOrigin::ProvisionalSpeech
-        });
+        ctx.command_origin = Some(CommandOrigin::CommittedSpeech);
         let origin = self.proposal_origin();
         let mic = self.speech.as_mut().unwrap();
-        if command_text.trim().is_empty()
-            || RememberIntent::parse(&command_text).is_some()
-            || dictation(&command_text).is_some()
-        {
-            mic.check = None;
-            return;
-        }
-        if let Some(check) = &mut mic.check
-            && check.origin == origin
-            && check.text == command_text
-        {
-            if committed && !check.committed {
-                self.decider_calls_saved += 1;
-            }
-            check.committed = committed;
-            return;
-        }
         let deadline = ctx.deadline;
         let decision = self.models.decider.addressability_with_context(
             ctx,
-            check_text.into(),
+            check_text,
             mic.recent.recent_lines().to_vec(),
         );
-        mic.check = Some(AddressCheck {
-            origin,
-            text: command_text,
-            committed,
-            accepted: None,
-            _cancel: token.drop_guard(),
-            decision: Box::pin(async move {
-                matches!(
-                    tokio::time::timeout_at(deadline, decision).await,
-                    Ok(Ok(
-                        AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
-                    ))
-                )
-            }),
-        });
+        let cancel = token.drop_guard();
+        mic.check = Some(Box::pin(async move {
+            let _cancel = cancel;
+            let accepted = matches!(
+                tokio::time::timeout_at(deadline, decision).await,
+                Ok(Ok(
+                    AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
+                ))
+            );
+            VoiceInput::Decided {
+                origin,
+                text: command_text,
+                accepted,
+            }
+        }));
     }
 
     pub(super) async fn speech_event(&mut self, input: VoiceInput) {
         let event = match input {
+            VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop))) => {
+                let _ = self.interrupt(Terminated).await;
+                return;
+            }
             VoiceInput::Raw(event) => event,
             VoiceInput::Decided {
                 origin,
@@ -1571,14 +1546,20 @@ impl Owner {
                     .unwrap_or(text)
                     .trim()
                     .trim_end_matches(['.', '!', '。', '！'])
-                    .to_ascii_lowercase()
+                    .to_lowercase()
                     .as_str()
                 {
-                    "stop" | "emergency stop" | "停止" | "停" => {
+                    "stop"
+                    | "emergency stop"
+                    | "停止"
+                    | "停"
+                    | "стоп"
+                    | "остановись"
+                    | "экстренная остановка" => {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" => {
+                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1600,7 +1581,6 @@ impl Owner {
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
                     .to_owned();
-                self.check_address(&text, command.clone(), false);
                 self.partial(command);
                 return;
             }
@@ -1624,7 +1604,7 @@ impl Owner {
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
                 } else {
-                    self.check_address(&text, command, true);
+                    self.check_address(text, command);
                 }
                 return;
             }

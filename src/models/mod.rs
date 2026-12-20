@@ -25,11 +25,12 @@ pub mod wire;
 pub use catalog::{
     BrainPlan, Capabilities as RouteCapabilities, CapabilityRole, Catalog, CredentialRef,
     DecisionPlan, DisclosureTier, Endpoint, EnginePresetId, ExchangeKind, MotorPlan, ResolvedRoute,
-    RoutePlan, SessionMeter, SpeechPlan, SpendReservation, Tariff, VerificationPlan, WireProtocol,
+    RoutePlan, SessionMeter, SpeechPlan, SpendReservation, Tariff, UsageEvent, UsageSink,
+    VerificationPlan, WireProtocol,
 };
 pub use decider::{
-    AddressabilityVerdict, Decider, LocalDecider, NoopDecider, RerankInput, RerankVerdict,
-    RiskEscalation, RiskInput, VerifyFramesInput,
+    AddressabilityVerdict, ConditionInput, ConditionVerdict, Decider, LocalDecider, NoopDecider,
+    RerankInput, RerankVerdict, RiskEscalation, RiskInput, VerifyFramesInput,
 };
 
 pub type Input<T> = BoxStream<'static, T>;
@@ -40,6 +41,11 @@ pub trait Speech: Send + Sync {
 }
 
 pub trait Brain: Send + Sync {
+    /// A routed provider sets the per-turn budget. Unbound brains use the owner's default.
+    fn turn_timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Called after streams drain on a true session change. A prompt epoch
     /// rotation does not retire the transcript or reset cumulative usage.
     fn retire_session<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, ()> {
@@ -174,10 +180,17 @@ pub type Pcm = Vec<i16>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpeechEvent {
     Audio(Pcm),
+    EmergencyStop,
     Partial(String),
     Final(String),
     SpeechStarted,
     SpeechEnded,
+}
+
+// Bound only while opening one controlled microphone. Its raw stop cue must
+// remain pollable even when the owner cannot advance the recognizer stream.
+tokio::task_local! {
+    pub(crate) static SPEECH_STOP: tokio::sync::mpsc::Sender<Result<SpeechEvent, ModelError>>;
 }
 
 #[derive(Clone, Debug)]
@@ -383,6 +396,10 @@ pub struct ProfileConfig {
     pub api_key_env: Option<String>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_max_edge: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

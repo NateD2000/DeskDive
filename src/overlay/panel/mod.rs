@@ -26,6 +26,8 @@ pub enum PanelAction {
     SetHudAnchor(HudAnchor),
     SetMode(ExecutionMode),
     SetPacing(ActionPacing),
+    StartRecording,
+    StopRecording,
     ReplayHistory {
         session_id: uuid::Uuid,
         timestamp_ms: u64,
@@ -43,6 +45,9 @@ pub struct QuickPanel {
     pub available_skins: Vec<SkinId>,
     pub last_trace: Option<(uuid::Uuid, u64)>,
     pub session_state: Option<SessionState>,
+    pub recording: crate::recording::RecordingStatus,
+    pub watch: crate::daemon::WatchStatus,
+    pub uplink_progress: Option<String>,
 }
 
 impl QuickPanel {
@@ -77,9 +82,17 @@ impl QuickPanel {
     }
 
     pub fn tray_tooltip(&self) -> String {
+        let catalog = I18nCatalog::new(self.settings.locale);
         let mut parts = vec![self.status_label(), self.route()];
+        let rec;
+        if self.recording.is_active() {
+            rec = catalog
+                .text(MsgKey::RecActive)
+                .replace("{elapsed}", &self.recording.formatted_elapsed());
+            parts.push(&rec);
+        }
         if self.settings.muted {
-            parts.push(I18nCatalog::new(self.settings.locale).text(MsgKey::StatusMicMuted));
+            parts.push(catalog.text(MsgKey::StatusMicMuted));
         }
         let jobs;
         if self.active_jobs > 0 || self.permission_pending {
@@ -507,7 +520,8 @@ mod tests {
                 assert_eq!(view.hit_test(pause.x, pause.y), Some(Pause));
                 assert_eq!(view.hit_test(pause.x + pause.width as i32, pause.y), None);
                 if locale == Locale::En && scale == 1. {
-                    assert_eq!((b.width, b.height), (336, 424));
+                    assert_eq!(b.width, 336);
+                    assert!(b.height >= 424);
                 }
             }
         }

@@ -1,12 +1,12 @@
 ## Related Issue (optional)
 
-<!-- Direct PRs are welcome for narrow bug fixes, localized platform bug fixes, small adapter fixes, tests, and docs. -->
-<!-- For new backends, core trait changes, safety-gate changes, cross-platform refactors, large features, or heavy dependencies, link the aligned Issue or Discussion first (e.g., Fixes #123). -->
+<!-- Track 1 (direct PRs welcome): narrow bug fixes, localized platform fixes, focused perf/diagnostics fixes, tests, docs, and lightweight host adapters. Keep no more than 3 open PRs at a time per contributor. -->
+<!-- Track 2 (queued for consolidation by default): large features, new backends, core trait/safety/session/mcp/IPC changes, or new dependencies. Prefer opening an Issue, repro, or small prototype first; absorbed work keeps Co-authored-by and release-notes credit. Link an aligned accepted Issue if one exists (e.g., Fixes #123). -->
 Issue: 
 
 ## Summary
 
-<!-- What changed and why? Keep each PR focused on a single concern. -->
+<!-- Describe what changed and why in your own words. Keep each PR focused on a single concern. -->
 
 ## Verification
 
@@ -16,11 +16,11 @@ Issue:
 
 ## AI Assistance
 
-<!-- AI-assisted and AI-written code is welcome. Write "None", or briefly note the tool/model used and what was tested. -->
+<!-- AI-assisted code is welcome for focused verified changes. Write "None", or briefly note the tool/model used and what was tested. Write PR descriptions and review replies in your own words. -->
 
 ## Checklist
 
-- [ ] Change stays focused on a single concern (and links an aligned Issue/Discussion for major changes), reuses existing trait hooks where available, keeps safety/confirmation defaults fail-closed, and notes any core trait, IPC compatibility, docs/disclosure, or new-dependency trade-offs (including binary-size impact) above.
+- [ ] Change stays focused on a single concern (within 3 open PRs per contributor), links an aligned Issue/Discussion for major changes, reuses existing trait hooks where available, keeps safety/confirmation defaults fail-closed, and notes any core trait, IPC compatibility, docs/disclosure, or new-dependency trade-offs (including binary-size impact) above.
 - [ ] Automated checks (`fmt`, `clippy`, `test`) and relevant reproduction or real-hardware verification passed before opening this PR.
-- [ ] If AI tools were used, I noted the tool/model and what was tested above.
+- [ ] If AI tools were used, I noted the tool/model and what was tested above, and wrote this summary in my own words.
 - [ ] Diff contains no secrets, unrelated formatting/refactors, or license-incompatible dependencies (`MIT OR Apache-2.0`).

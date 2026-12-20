@@ -135,6 +135,7 @@ struct Connection {
     wire: Box<dyn InteractiveWire>,
     billing: Billing,
     after_screen: Option<Value>,
+    vision_max_edge: u32,
 }
 
 impl Connection {
@@ -211,6 +212,7 @@ pub(in crate::models) struct Live {
     transport: Transport,
     wire: Arc<dyn Fn() -> Box<dyn InteractiveWire> + Send + Sync>,
     routed: bool,
+    vision_max_edge: Option<u32>,
     blocks: bool,
     prefixes: Prefixes,
     usage: UsageMeter,
@@ -228,12 +230,14 @@ impl Live {
         wire: W,
         motor: MotorMode,
         routed: bool,
+        vision_max_edge: Option<u32>,
     ) -> Self {
         Self {
             transport,
             wire: Arc::new(move || Box::new(wire.clone())),
             motor,
             routed,
+            vision_max_edge,
             blocks: false,
             prefixes: Default::default(),
             usage: Default::default(),
@@ -271,6 +275,12 @@ impl Live {
             wire,
             billing: self.billing.clone(),
             after_screen: None,
+            vision_max_edge: self
+                .billing
+                .route()
+                .and_then(|r| r.vision_max_edge)
+                .or(self.vision_max_edge)
+                .unwrap_or(1024),
         })
     }
 
@@ -647,15 +657,17 @@ impl Brain for Live {
 
 impl Speech for Live {
     fn open(&self, ctx: Ctx, input: Input<Pcm>) -> Output<SpeechEvent> {
-        let client = self.clone();
-        output(ctx.clone(), move |events| async move {
-            client
-                .run(
-                    ctx,
-                    input.map(BrainInput::Audio).boxed(),
-                    Destination::Speech(events),
-                )
-                .await
+        crate::models::speech::capture(ctx, input, false, |ctx, input, _| {
+            let client = self.clone();
+            output(ctx.clone(), move |events| async move {
+                client
+                    .run(
+                        ctx,
+                        input.map(BrainInput::Audio).boxed(),
+                        Destination::Speech(events),
+                    )
+                    .await
+            })
         })
     }
 }
@@ -770,7 +782,7 @@ impl Session {
         self.granted = false;
     }
 
-    fn admit_latest(&mut self) {
+    fn admit_latest(&mut self, edge: u32) {
         if let Some((observation, revision)) = self.latest.take() {
             let decision = self.gate.observe(&observation);
             let skip = !decision.send_frame
@@ -785,7 +797,7 @@ impl Session {
                         if skip {
                             Ok(None)
                         } else {
-                            media::realtime_jpeg(observation.frame, 1024)
+                            media::realtime_jpeg(observation.frame, edge)
                                 .await
                                 .map(Some)
                         },
@@ -839,7 +851,7 @@ impl Session {
                 }
             }
             if drained {
-                self.admit_latest();
+                self.admit_latest(connection.vision_max_edge);
                 return Ok(());
             }
             tokio::task::consume_budget().await;
@@ -886,7 +898,7 @@ impl Session {
                         )
                         .await?;
                     } else {
-                        self.admit_latest();
+                        self.admit_latest(connection.vision_max_edge);
                     }
                 }
             }

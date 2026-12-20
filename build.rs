@@ -20,7 +20,20 @@ fn main() {
             .file(fixture)
             .cargo_metadata(false)
             .compile("deskdive_capture_fixture");
+        let recorder = "src/recording/macos_recorder.m";
+        println!("cargo:rerun-if-changed={recorder}");
+        build.clone().file(recorder).compile("deskdive_recorder");
         build.file(file).compile("deskdive_capture");
+        for framework in [
+            "AVFoundation",
+            "VideoToolbox",
+            "CoreMedia",
+            "CoreVideo",
+            "AudioToolbox",
+            "CoreGraphics",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-arg=-fapple-link-rtlib");
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

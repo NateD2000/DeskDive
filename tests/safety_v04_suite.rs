@@ -435,6 +435,82 @@ async fn mandatory_classes_survive_allow_and_coordinate_clicks_can_escalate() {
 }
 
 #[tokio::test]
+async fn russian_commands_chatter_and_destructive_labels_use_unicode_words() {
+    use AddressabilityVerdict::{Command, Ignore, Uncertain};
+    let ctx = Ctx {
+        budget: None,
+        execution_mode: ExecutionMode::Standard,
+        command_origin: None,
+        memory: Default::default(),
+        session_id: "ru".into(),
+        generation_id: 1,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation_token: CancellationToken::new(),
+    };
+    let local = LocalDecider::default();
+    let classify = |text: &str| local.addressability(ctx.clone(), text.into());
+    for word in ["Привет!", "СПАСИБО", "хорошо", "ладно", "угу"] {
+        assert_eq!(classify(word).await.unwrap(), Ignore);
+    }
+    for verb in [
+        "нажми",
+        "кликни",
+        "открой",
+        "закрой",
+        "введи",
+        "напечатай",
+        "прокрути",
+        "переключи",
+        "сохрани",
+        "удали",
+        "стоп",
+        "отмени",
+        "скопируй",
+        "вставь",
+        "перетащи",
+    ] {
+        let phrase = format!("Пожалуйста, {} файл.", verb.to_uppercase());
+        assert_eq!(classify(&phrase).await.unwrap(), Command, "{phrase}");
+    }
+    assert_eq!(
+        classify("Можешь, пожалуйста, нажми сюда").await.unwrap(),
+        Command
+    );
+    assert_eq!(classify("стопка").await.unwrap(), Uncertain);
+
+    // The disabled route allows everything. The mandatory gate still applies.
+    let desktop = Arc::new(Desktop::default());
+    let control = desktop.start(Arc::new(NoopDecider)).await;
+    for label in [
+        "удалить",
+        "отправить",
+        "оплатить",
+        "очистить",
+        "купить",
+        "подтвердить",
+        "разрешить",
+        "перевести",
+        "опубликовать",
+        "перезаписать",
+    ] {
+        let update = support::query_click(&format!("«{}»", label.to_uppercase()));
+        let input = RiskInput {
+            update: update.clone(),
+            frame: None,
+        };
+        assert_eq!(
+            local.risk_escalation(ctx.clone(), input).await.unwrap(),
+            RiskEscalation::Review,
+            "{label}"
+        );
+        let id = review(&control, update).await;
+        control.cancel_review(id).await.unwrap();
+        control.resume().await.unwrap();
+    }
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() {
     let desktop = Arc::new(Desktop::default());
     let control = desktop.start(Arc::new(NoopDecider)).await;

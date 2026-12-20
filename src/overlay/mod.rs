@@ -9,6 +9,7 @@ use crate::desktop::{NormPoint, Rect};
 
 pub mod companion;
 mod fake;
+pub mod hud_snapshot;
 mod layout;
 #[cfg(target_os = "macos")]
 mod macos;

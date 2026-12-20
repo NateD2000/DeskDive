@@ -1163,3 +1163,26 @@ async fn paid_decider_rejects_exhausted_budget_cancellation_and_oversized_input_
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn visual_verification_bounds_the_entire_http_response() {
+    use std::time::Duration;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut p = profile(
+        "cloud-verify",
+        Some(format!("http://{}", listener.local_addr().unwrap())),
+    );
+    p.timeout_secs = Some(1);
+    let verify = verify::build(&p, None).unwrap();
+    let mut assessment = verify.assess(ctx(), check(None));
+    let (_socket, _) = tokio::select! {
+        request = listener.accept() => request.unwrap(),
+        verdict = &mut assessment => panic!("{verdict:?}"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(10), assessment).await,
+        Ok(Err(ModelError::DeadlineExceeded))
+    ));
+}

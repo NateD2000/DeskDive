@@ -19,7 +19,7 @@ body:
     attributes:
       label: Proposed behavior & architectural fit
       description: |
-        DeskDive keeps a single ~13-18 MB native binary behind `DesktopBackend`, `Overlay`, `AudioBackend`, and `Speech`/`Brain`/`Motor`/`Verify` traits without bypassing local `Confirm` safety or physical takeover.
+        DeskDive keeps a single ~10-14 MB native binary behind `DesktopBackend`, `Overlay`, `AudioBackend`, and `Speech`/`Brain`/`Motor`/`Verify` traits without bypassing local `Confirm` safety or physical takeover.
     validations:
       required: true
   - type: textarea

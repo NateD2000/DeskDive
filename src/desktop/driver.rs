@@ -187,6 +187,14 @@ impl DesktopCore {
 }
 
 fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation, DesktopError> {
+    observe_inner(driver, request, true)
+}
+
+fn observe_inner(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    publish: bool,
+) -> Result<Observation, DesktopError> {
     let monitors = driver.monitors()?;
     let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
@@ -205,7 +213,11 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
             point: NormPoint::from_pixel(bounds, x, y).ok()?,
             left,
             right,
-            scroll: driver.core().scroll.swap(0, Ordering::Relaxed),
+            scroll: if publish {
+                driver.core().scroll.swap(0, Ordering::Relaxed)
+            } else {
+                driver.core().scroll.load(Ordering::Relaxed)
+            },
         })
     });
     let frame = if frame.width() > w || frame.height() > h {
@@ -221,6 +233,17 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
     } else {
         frame
     };
+    if !publish {
+        return Ok(Observation {
+            observation_id: 0,
+            captured_at,
+            bounds,
+            frame: Arc::new(frame),
+            monitors,
+            active_window,
+            pointer,
+        });
+    }
     let core = driver.core();
     let mut history = core.history.lock().unwrap();
     let obs = Observation {
@@ -540,6 +563,18 @@ impl<D: Driver> DesktopBackend for D {
         let driver = self.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || observe(&driver, request))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
+    fn observe_passive(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || observe_inner(&driver, request, false))
                 .await
                 .map_err(|e| DesktopError::Backend(e.to_string()))?
         })

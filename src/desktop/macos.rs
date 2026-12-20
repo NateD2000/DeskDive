@@ -16,7 +16,7 @@ use std::sync::{Mutex, RwLock};
 mod filter;
 mod monitor;
 pub(crate) mod objc;
-mod protected;
+pub(crate) mod protected;
 mod screen;
 pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;

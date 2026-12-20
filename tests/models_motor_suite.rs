@@ -1196,3 +1196,45 @@ async fn grounding_reserves_only_cache_misses_and_respects_cancellation_budget()
     ));
     assert_eq!(requests.await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn configured_edge_scales_pixel_answers_but_cache_compares_original_bytes() {
+    let (url, requests) = fixture::http(vec![json!({"x":9,"y":4,"space":"pixel"}); 2]).await;
+    let mut p = profile("openai-grounding", Some(url));
+    p.vision_max_edge = Some(10);
+    let motor = motor::build(&p, None).unwrap();
+    let mut changed = observation(3);
+    Arc::make_mut(&mut changed.frame).get_pixel_mut(0, 0)[0] += 1;
+    for obs in [observation(1), observation(2), changed] {
+        let id = obs.observation_id;
+        let mut events = motor.run(ctx(), locate("file"), stream::iter([obs]).boxed());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Target {
+                observation_id: id,
+                point: NormPoint { x: 1., y: 1. },
+                bounds: None
+            })
+        );
+    }
+    let requests = timeout(Duration::from_secs(1), requests)
+        .await
+        .unwrap()
+        .unwrap();
+    let png = |n: usize| {
+        requests[n].body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(png(0), png(1));
+    let bytes = STANDARD
+        .decode(png(0).strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&bytes)
+            .unwrap()
+            .into_rgba8()
+            .dimensions(),
+        (10, 5)
+    );
+}

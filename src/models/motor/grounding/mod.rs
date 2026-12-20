@@ -134,26 +134,10 @@ async fn request(
     frame: Arc<RgbaImage>,
     query: &str,
 ) -> Result<(Value, (u32, u32)), ModelError> {
-    let (url, size) = tokio::task::spawn_blocking(move || {
-        let frame = &*frame;
-        let edge = frame.width().max(frame.height());
-        let resized;
-        let image = if edge > MAX_EDGE {
-            let scale = |n| (f64::from(n) * f64::from(MAX_EDGE) / f64::from(edge)).round() as u32;
-            resized = imageops::resize(
-                frame,
-                scale(frame.width()).max(1),
-                scale(frame.height()).max(1),
-                imageops::FilterType::Triangle,
-            );
-            &resized
-        } else {
-            frame
-        };
-        vision::png_url(image).map(|url| (url, image.dimensions()))
-    })
-    .await
-    .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
+    let edge = client.vision_max_edge.unwrap_or(MAX_EDGE);
+    let (url, size) = tokio::task::spawn_blocking(move || vision::png_url(&frame, edge))
+        .await
+        .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
     let prompt = format!(
         "Localize the UI element {query:?}.\n\
          Only when no matching element is visible, set found to false and omit coordinates.\n\

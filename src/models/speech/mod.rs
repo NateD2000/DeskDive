@@ -1,4 +1,8 @@
+mod eot;
+mod keyword;
 mod openai;
+
+pub use eot::with_eot;
 
 use std::sync::Arc;
 
@@ -32,32 +36,19 @@ impl Speech for Disabled {
 
 impl Speech for Passthrough {
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
-        if POLICY
-            .try_with(|p| {
-                p.borrow()
-                    .as_ref()
-                    .is_some_and(|policy| policy.local_only.is_some())
-            })
-            .unwrap_or(false)
-        {
-            return stream::once(async {
-                Err(ModelError::Config(
-                    "Wake words require local transcription".into(),
-                ))
-            })
-            .boxed();
-        }
-        futures::stream::unfold(Some((ctx.cancellation_token, pcm)), |state| async move {
-            let (cancel, mut pcm) = state?;
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Some((Err(ModelError::Cancelled), None)),
-                frame = pcm.next() => {
-                    frame.map(|audio| (Ok(SpeechEvent::Audio(audio)), Some((cancel, pcm))))
+        capture(ctx, pcm, false, |ctx, pcm, _| {
+            futures::stream::unfold(Some((ctx.cancellation_token, pcm)), |state| async move {
+                let (cancel, mut pcm) = state?;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Some((Err(ModelError::Cancelled), None)),
+                    frame = pcm.next() => {
+                        frame.map(|audio| (Ok(SpeechEvent::Audio(audio)), Some((cancel, pcm))))
+                    }
                 }
-            }
+            })
+            .boxed()
         })
-        .boxed()
     }
 }
 
@@ -98,7 +89,18 @@ pub(super) fn bind(
 // Speech::open is shared with streaming duplex adapters. Bind the per-owner
 // policy only while constructing a stream, never globally across sessions.
 pub type TurnCheck = fn(&[i16]) -> bool;
-struct CapturePolicy {
+
+fn loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    }
+}
+
+pub(super) struct CapturePolicy {
+    eot: Option<eot::Sidecar>,
     early: usize,
     silence: usize,
     minimum: usize,
@@ -139,11 +141,41 @@ pub fn open_with_turncheck(
         silence: samples(config.min_silence_ms),
         minimum: samples(config.min_speech_ms),
         check,
+        eot: None,
         local_only,
     };
     POLICY.sync_scope(std::cell::RefCell::new(Some(policy)), || {
         speech.open(ctx, pcm)
     })
+}
+
+/// Only built-in live microphone streams outlive the caller's request
+/// deadline. Files and third-party Speech implementations keep their context.
+pub(super) fn capture(
+    mut ctx: Ctx,
+    pcm: Input<Pcm>,
+    loopback_stt: bool,
+    open: impl FnOnce(Ctx, Input<Pcm>, Option<CapturePolicy>) -> Output<SpeechEvent>,
+) -> Output<SpeechEvent> {
+    let Some(mut policy) = POLICY.try_with(|slot| slot.take()).ok().flatten() else {
+        return open(ctx, pcm, None);
+    };
+    let pcm = match policy.local_only.take() {
+        Some(local) if loopback_stt => local,
+        Some(_) => {
+            return stream::once(async {
+                Err(ModelError::Config(
+                    "Wake words require local transcription".into(),
+                ))
+            })
+            .boxed();
+        }
+        None => pcm,
+    };
+    // Match the owner's warm dialogue horizon. Cancellation owns capture,
+    // and each HTTP upload gets a fresh deadline in BoundedWire.
+    ctx.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u32::MAX.into());
+    keyword::monitor(pcm, |pcm| open(ctx, pcm, Some(policy)))
 }
 
 #[cfg(test)]

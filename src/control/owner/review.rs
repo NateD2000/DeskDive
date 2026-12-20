@@ -1,4 +1,4 @@
-use crate::overlay::{ReviewPrompt, TrustedPresentation};
+use crate::overlay::ReviewPrompt;
 
 use super::*;
 
@@ -82,13 +82,7 @@ fn on_display(action: &ResolvedAction, monitors: &[crate::desktop::MonitorInfo])
 }
 
 impl Owner {
-    pub(super) fn propose(
-        &mut self,
-        update: Update,
-        mut reply: Destination,
-        review_id: u64,
-        deadline: Instant,
-    ) {
+    pub(super) fn propose(&mut self, update: Update, mut reply: Destination, review_id: u64) {
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
@@ -106,10 +100,15 @@ impl Owner {
         static NEXT_PRESENTATION_ID: AtomicU64 = AtomicU64::new(1);
         let presentation_id =
             NEXT_PRESENTATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut work = self.work();
+        work.capture_request = self.target_capture(&reply);
+        let timeout = self.config.review_timeout;
         let prompt = ReviewPrompt {
             presentation_id,
             review_id,
-            deadline,
+            // The overlay needs an absolute bound even during its first draw.
+            // The owner only arms the operator timer when the pin is ready.
+            deadline: work.ctx.deadline,
             details: gate::details(&update),
         };
         self.pending = Some(Pending {
@@ -123,8 +122,6 @@ impl Owner {
         });
         let mut scene = self.scene();
         let context = self.hud_context();
-        let mut work = self.work();
-        work.capture_request = self.target_capture(&reply);
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
@@ -142,13 +139,8 @@ impl Owner {
                         "Target outside captured display".into(),
                     ));
                 }
-                let preview = pin.preview();
-                work.wait(work.overlay.present_trusted(
-                    scene,
-                    context,
-                    TrustedPresentation::DesktopReview { prompt, preview },
-                ))
-                .await?;
+                work.present_review(scene, context, prompt, pin.preview(), timeout)
+                    .await?;
                 Ok(pin)
             }
             .await;

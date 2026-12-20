@@ -1,6 +1,6 @@
 //! Shared HTTP and image handling for the two visual model roles.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
+use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder, imageops};
 use serde_json::{Value, json};
 
 use crate::models::{
@@ -9,7 +9,7 @@ use crate::models::{
         deepseek, openai_compat,
         transport::{self, Transport},
     },
-    exchange::usage::Billing,
+    exchange::{bounded::request_timeout, usage::Billing},
 };
 
 #[derive(Clone)]
@@ -17,6 +17,8 @@ pub struct Http {
     transport: Transport,
     pub(in crate::models) model: Option<String>,
     billing: Billing,
+    timeout_secs: Option<u64>,
+    pub vision_max_edge: Option<u32>,
     anthropic: bool,
     chat_path: &'static str,
     chat_options: Value,
@@ -65,6 +67,8 @@ impl Http {
             transport: Transport::new(endpoint.as_str(), key, header)?,
             model: profile.model.clone(),
             billing: Billing::default(),
+            timeout_secs: profile.timeout_secs,
+            vision_max_edge: profile.vision_max_edge,
             anthropic: adapter == "anthropic",
             chat_path,
             chat_options: json!({"stream":false}),
@@ -72,6 +76,9 @@ impl Http {
     }
 
     pub fn with_billing(mut self, billing: Billing) -> Self {
+        if let Some(route) = billing.route() {
+            self.vision_max_edge = route.vision_max_edge;
+        }
         self.billing = billing;
         self
     }
@@ -83,6 +90,15 @@ impl Http {
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, ModelError> {
+        tokio::time::timeout(
+            request_timeout(&self.billing, self.timeout_secs),
+            self.send(path, body),
+        )
+        .await
+        .map_err(|_| ModelError::DeadlineExceeded)?
+    }
+
+    async fn send(&self, path: &str, body: Value) -> Result<Value, ModelError> {
         let mut request = self.transport.post(path);
         if self.anthropic {
             request = request.header("anthropic-version", "2023-06-01");
@@ -178,7 +194,21 @@ fn transport_error(err: reqwest::Error) -> ModelError {
     }
 }
 
-pub fn png_url(frame: &RgbaImage) -> Result<String, ModelError> {
+pub fn png_url(frame: &RgbaImage, limit: u32) -> Result<(String, (u32, u32)), ModelError> {
+    let edge = frame.width().max(frame.height());
+    let resized;
+    let frame = if edge > limit {
+        let scale = |n| (f64::from(n) * f64::from(limit) / f64::from(edge)).round() as u32;
+        resized = imageops::resize(
+            frame,
+            scale(frame.width()).max(1),
+            scale(frame.height()).max(1),
+            imageops::FilterType::Triangle,
+        );
+        &resized
+    } else {
+        frame
+    };
     let mut encoded = Vec::new();
     PngEncoder::new(&mut encoded)
         .write_image(
@@ -190,5 +220,5 @@ pub fn png_url(frame: &RgbaImage) -> Result<String, ModelError> {
         .map_err(|_| ModelError::Config("Cannot encode observation as PNG".into()))?;
     let mut data = String::from("data:image/png;base64,");
     STANDARD.encode_string(encoded, &mut data);
-    Ok(data)
+    Ok((data, frame.dimensions()))
 }

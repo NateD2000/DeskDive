@@ -115,7 +115,7 @@ impl Client {
             "vllm-omni",
             "openai-realtime",
             "/v1",
-            r#"model="vision""#,
+            "model='vision'\nvision_max_edge=16\ntimeout_secs=1",
             r#"brain="peer""#,
             &SessionMeter::new(None),
         );
@@ -496,6 +496,9 @@ async fn gemini_early_turn_complete_finishes_on_eof_with_an_unanswered_tool() {
 async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_across_packets() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut client, mut ws) = Client::standard(&listener).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
     client
         .input
         .unbounded_send(BrainInput::Text("inspect".into()))
@@ -511,9 +514,9 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
                     x: 0,
                     y: 0,
                     width: 32,
-                    height: 32,
+                    height: 24,
                 },
-                frame: Arc::new(image::RgbaImage::new(32, 32)),
+                frame: Arc::new(image::RgbaImage::new(32, 24)),
                 monitors: vec![],
                 active_window: None,
                 pointer: None,
@@ -525,6 +528,13 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
     assert_eq!(image["type"], "conversation.item.create");
     let content = &image["item"]["content"][0];
     assert_eq!(content["type"], "input_image");
+    let data = content["image_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("data:image/jpeg;base64,")
+        .unwrap();
+    let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+    assert_eq!((image.width(), image.height()), (16, 12));
     assert!(
         content["image_url"]
             .as_str()

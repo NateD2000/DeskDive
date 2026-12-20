@@ -572,3 +572,280 @@ fn generic_decisions_require_a_model_and_visual_routes_reject_text_only_jev() {
         Err(ModelError::Config(_))
     ));
 }
+
+fn condition() -> deskdive::models::ConditionInput {
+    deskdive::models::ConditionInput {
+        frame: observation(1).frame,
+        condition: "Is the download complete?".into(),
+    }
+}
+
+#[tokio::test]
+async fn semantic_conditions_use_visual_predicates_or_report_uncertainty() {
+    use deskdive::models::{ConditionVerdict as V, Decider, LocalDecider};
+    assert!(matches!(
+        LocalDecider::default()
+            .assess_condition(ctx(), condition())
+            .await,
+        Ok(V::Uncertain { .. })
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let text = routes(&url, "kind='opencode'\nmodel='jev-1.14'", "", None)
+        .unwrap()
+        .decider;
+    assert!(matches!(
+        text.assess_condition(ctx(), condition()).await,
+        Ok(V::Uncertain { .. })
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+
+    for (config, name, answer) in [
+        (
+            "kind='seppia'\nprotocol='systemone'\nmodel='local'",
+            "condition",
+            json!({"answers":{"condition":{"type":"noul","noul":0.8}}}),
+        ),
+        (
+            "kind='openai-decisions'\nmodel='gpt-6-luna'",
+            "condition",
+            json!({"answers":[{"name":"condition","type":"predicate","probability":0.95}]}),
+        ),
+        (
+            "kind='vlx'",
+            "stop",
+            json!({"answers":{"effect":{"type":"noul","noul":0.1},"stop":{"type":"noul","noul":0.9}}}),
+        ),
+    ] {
+        let (url, requests) = fixture::http(vec![answer, json!({"answers":{}})]).await;
+        let d = routes(&url, config, "", None).unwrap().decider;
+        assert!(
+            matches!(
+                d.assess_condition(ctx(), condition()).await,
+                Ok(V::Match { .. })
+            ),
+            "{config}"
+        );
+        assert!(matches!(
+            d.assess_condition(ctx(), condition()).await,
+            Ok(V::Uncertain { .. })
+        ));
+        let body = &requests.await.unwrap()[0].body;
+        assert!(body.to_string().contains(&condition().condition));
+        assert!(body.to_string().contains("data:image/png;base64,"));
+        if name == "stop" {
+            assert_eq!(body["before"], body["after"]);
+            assert_eq!(body["questions"]["stop"]["noul"], condition().condition);
+        } else if body["questions"].is_array() {
+            assert_eq!(body["questions"][0]["name"], name);
+            assert_eq!(body["input"][0]["content"].as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(body["questions"][name]["type"], "noul");
+            assert_eq!(body["images"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn generative_conditions_send_one_frame_in_each_native_format() {
+    use deskdive::models::ConditionVerdict;
+    let text = r#"{"verdict":"no_match","reason":"Still downloading"}"#;
+    for (kind, reply) in [
+        (
+            "openai-compat",
+            json!({"choices":[{"message":{"content":text}}]}),
+        ),
+        ("ollama", json!({"message":{"content":text}})),
+        (
+            "anthropic",
+            json!({"content":[{"type":"text","text":text}]}),
+        ),
+        (
+            "openai-responses",
+            json!({"status":"completed","output_text":text}),
+        ),
+        (
+            "gemini-http",
+            json!({"candidates":[{"content":{"parts":[{"text":text}]}}]}),
+        ),
+    ] {
+        let (url, requests) = fixture::http(vec![reply]).await;
+        let d = routes(&url, &format!("kind='{kind}'\nmodel='local'"), "", None)
+            .unwrap()
+            .decider;
+        assert!(
+            matches!(
+                d.assess_condition(ctx(), condition()).await,
+                Ok(ConditionVerdict::NoMatch { .. })
+            ),
+            "{kind}"
+        );
+        let body = requests.await.unwrap()[0].body.to_string();
+        assert_eq!(body.matches("iVBOR").count(), 1);
+        assert!(body.contains(&condition().condition));
+    }
+}
+
+#[tokio::test]
+async fn standard_shortcuts_need_valid_movement_or_positive_editable_focus() {
+    use deskdive::{control::ExecutionMode, desktop::NormPoint};
+    let (url, requests) = fixture::http(vec![json!({"verdict":"review"}); 3]).await;
+    let d = routes(&url, "kind='openai-compat'\nmodel='local'", "", None)
+        .unwrap()
+        .decider;
+    let point = Target::Point(NormPoint { x: 0.25, y: 0.5 });
+    let risk = |action| RiskInput {
+        update: Update::Ready(action),
+        frame: None,
+    };
+    let movement = risk(Action::Move {
+        target: point.clone(),
+    });
+    let scroll = |delta| {
+        risk(Action::Scroll {
+            target: point.clone(),
+            delta,
+        })
+    };
+    for input in [movement.clone(), scroll(-3)] {
+        assert_eq!(
+            d.risk_escalation(ctx(), input).await.unwrap(),
+            RiskEscalation::Allow
+        );
+    }
+    assert_eq!(
+        d.risk_escalation(ctx(), scroll(21)).await.unwrap(),
+        RiskEscalation::Review
+    );
+    let text = |s: &str| risk(Action::Text(s.into()));
+    assert_eq!(
+        d.risk_escalation_with_focus(ctx(), text("hello"), Some(true))
+            .await
+            .unwrap(),
+        RiskEscalation::Allow
+    );
+    assert_eq!(
+        d.risk_escalation_with_focus(ctx(), text("delete"), Some(true))
+            .await
+            .unwrap(),
+        RiskEscalation::Review
+    );
+    for editable in [None, Some(false)] {
+        assert_eq!(
+            d.risk_escalation_with_focus(ctx(), text("hello"), editable)
+                .await
+                .unwrap(),
+            RiskEscalation::Review
+        );
+    }
+    let strict = deskdive::models::Ctx {
+        execution_mode: ExecutionMode::StepConfirm,
+        ..ctx()
+    };
+    assert_eq!(
+        d.risk_escalation(strict, movement).await.unwrap(),
+        RiskEscalation::Review
+    );
+    assert_eq!(requests.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn standard_text_admission_skips_a_stalled_check_only_with_fresh_editable_focus() {
+    use deskdive::{
+        control::{Envelope, ResultMsg, SessionState, start_control},
+        desktop::{FakeDesktop, Primitive, WindowInfo},
+        overlay::FakeOverlay,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let models = routes(&url, "kind='openai-compat'\nmodel='local'", "", None).unwrap();
+    let window = |editable| WindowInfo {
+        id: "editor".into(),
+        title: "Draft".into(),
+        app: None,
+        editable,
+        bounds: None,
+    };
+    for editable in [Some(true), None, Some(false)] {
+        let desktop = Arc::new(FakeDesktop::new());
+        let control = start_control(
+            Default::default(),
+            desktop.clone(),
+            Arc::new(FakeOverlay::default()),
+            None,
+            models.clone(),
+        )
+        .await
+        .unwrap();
+        desktop.set_active_window(Some(window(Some(true))));
+        let frame = control.observe(Default::default()).await.unwrap();
+        desktop.set_active_window(Some(window(editable)));
+        let status = control.status().await.unwrap();
+        let header = Envelope {
+            session_id: status.session_id,
+            generation_id: status.generation_id,
+            scene_revision: status.scene_revision,
+            observation_id: Some(frame.observation_id),
+            seq: status.next_seq,
+            command_id: "literal".into(),
+        };
+        let submit = control.submit(header, Update::Ready(Action::Text("hello".into())));
+        if editable == Some(true) {
+            let result = tokio::select! {
+                result = submit => result.unwrap(),
+                _ = listener.accept() => panic!("editable literal reached the secondary Decider"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("editable literal exceeded the secondary check budget"),
+            };
+            assert!(matches!(result, ResultMsg::Executed { .. }));
+            assert_eq!(desktop.recorded(), [Primitive::Text("hello".into())]);
+        } else {
+            let (result, _stalled) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(submit, listener.accept())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result.unwrap(), ResultMsg::Nack { .. }));
+            assert_eq!(
+                control.status().await.unwrap().state,
+                SessionState::Reviewing
+            );
+            assert!(desktop.recorded().is_empty());
+        }
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncertain() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let d = routes(
+        &url,
+        "kind='openai-compat'\nmodel='local'\ntimeout_secs=1",
+        "",
+        None,
+    )
+    .unwrap()
+    .decider;
+    let risk = tokio::time::timeout(
+        Duration::from_secs(1),
+        d.risk_escalation(ctx(), click("Downloads")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(risk.unwrap(), RiskEscalation::Review);
+    let verdict = tokio::time::timeout(
+        Duration::from_secs(2),
+        d.assess_condition(ctx(), condition()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        verdict,
+        Ok(deskdive::models::ConditionVerdict::Uncertain { .. })
+    ));
+}

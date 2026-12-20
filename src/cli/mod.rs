@@ -6,7 +6,7 @@ use crate::{
     daemon::{DaemonIpc, IpcRequest, IpcResponse, JobRef},
     desktop::DesktopBackend,
     diagnostics::{self, HudSelfCheck},
-    i18n::Locale,
+    i18n::{I18nCatalog, Locale, MsgKey},
     overlay::{self, Overlay, OverlayError},
     telemetry::{HistoryRecord, JsonlLedger, UsageSummary},
 };
@@ -95,7 +95,13 @@ pub enum Command {
     #[command(subcommand)]
     /// Inspect or control the active session.
     Session(SessionCommand),
-    /// List agents, submit prompts or cancel a job.
+    #[command(about = I18nCatalog::detect().text(MsgKey::RecRow),
+        after_help = examples!("record start", "record status --json", "record stop"))]
+    Record {
+        #[command(subcommand)]
+        action: RecordCommand,
+    },
+    /// List agents, submit prompts and manage running jobs.
     Uplink {
         #[command(subcommand)]
         action: Option<UplinkCommand>,
@@ -317,6 +323,15 @@ pub enum SessionCommand {
     Resume,
     Stop,
 }
+#[derive(Subcommand)]
+pub enum RecordCommand {
+    #[command(about = I18nCatalog::detect().text(MsgKey::RecStart))]
+    Start,
+    #[command(about = I18nCatalog::detect().text(MsgKey::RecStop))]
+    Stop,
+    #[command(about = I18nCatalog::detect().text(MsgKey::CliStatus))]
+    Status,
+}
 #[derive(Subcommand, Default)]
 pub enum UplinkCommand {
     #[default]
@@ -327,6 +342,19 @@ pub enum UplinkCommand {
     },
     Cancel {
         job_ref: uuid::Uuid,
+    },
+    #[command(about = I18nCatalog::detect().text(MsgKey::UplinkSteer))]
+    Steer {
+        job_ref: uuid::Uuid,
+        text: String,
+    },
+    #[command(about = I18nCatalog::detect().text(MsgKey::UplinkProgress))]
+    Progress {
+        job_ref: uuid::Uuid,
+        #[arg(long, default_value_t = 0, value_name = "SEQ")]
+        after: u64,
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
 }
 
@@ -418,6 +446,122 @@ pub fn print_result(data: &impl Serialize, json: bool) -> io::Result<()> {
     }
     fields(&mut out, &value)
 }
+
+fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
+    use MsgKey::*;
+    // Map entries here are operator-chosen names, even when one is "model".
+    if matches!(parent, "providers" | "uplinks") {
+        return None;
+    }
+    Some(match key {
+        "state" => CliLabelState,
+        "pid" => CliLabelPid,
+        "logs" => CliLabelLogs,
+        "host" => CliLabelHost,
+        "path" | "registered" => CliLabelPath,
+        "changed" => CliLabelChanged,
+        "backup" => CliLabelBackup,
+        "profile" => CliLabelProfile,
+        "entries" => CliLabelEntries,
+        "job" | "job_ref" | "active_job" => CliLabelJob,
+        "route" | "active_route" => CliLabelRoute,
+        "recording" => CliLabelRecording,
+        "elapsed_secs" => CliLabelElapsed,
+        "last_file" => CliLabelFile,
+        "output_dir" => CliLabelDirectory,
+        "include_hud" => RecIncludeHud,
+        "max_disk_mb" => RecDiskLimit,
+        "error" | "error_code" => CliLabelError,
+        "detail" | "error_detail" => CliLabelDetail,
+        "status" => CliStatus,
+        "provider" => CliProvider,
+        "model" => CliModel,
+        "role" => CliRole,
+        "result" => CliResult,
+        "session" => LiveSession,
+        "settings" => TabSettings,
+        "memory" => TabMemory,
+        "credentials" => CliCredentials,
+        "providers" => ModelsProviders,
+        "routing" => ModelsRoles,
+        "brain" => RoleBrain,
+        "speech" => RoleSpeech,
+        "decide" => RoleDecide,
+        "motor" => RoleMotor,
+        "verify" => RoleVerify,
+        "name" => ModelsName,
+        "endpoint" => ModelsEndpoint,
+        "protocol" => ModelsProtocol,
+        "uplinks" => ModelsUplinks,
+        "locale" => PanelLanguage,
+        "mode" | "execution_mode" => PanelMode,
+        "pacing" => PanelPacing,
+        "skin" => PanelSkin,
+        "hud_style" => HudStyle,
+        "hud_anchor" => HudAnchor,
+        "hud_scale" => DoctorCheckHudScale,
+        _ => return None,
+    })
+}
+
+pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        return write_json(out, data);
+    }
+    fn fields(
+        out: &mut impl Write,
+        value: &serde_json::Value,
+        catalog: I18nCatalog,
+        parent: &str,
+        indent: usize,
+    ) -> io::Result<()> {
+        use serde_json::Value;
+        use unicode_width::UnicodeWidthStr;
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let label = field_label(parent, key).map_or(key.as_str(), |k| catalog.text(k));
+                    write!(out, "{:indent$}{label}", "")?;
+                    if value.is_object() || value.is_array() {
+                        writeln!(out)?;
+                        fields(out, value, catalog, key, indent + 2)?;
+                    } else {
+                        let pad = 24_usize.saturating_sub(label.width());
+                        write!(out, "{:pad$} ", "")?;
+                        fields(out, value, catalog, key, indent)?;
+                    }
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    if !row.is_object() {
+                        write!(out, "{:indent$}", "")?;
+                    }
+                    fields(out, row, catalog, "", indent)?;
+                }
+            }
+            Value::Bool(b) => {
+                let key = if *b {
+                    MsgKey::CliLabelYes
+                } else {
+                    MsgKey::CliLabelNo
+                };
+                writeln!(out, "{}", catalog.text(key))?;
+            }
+            Value::String(s) => writeln!(out, "{}", s.replace(char::is_control, " "))?,
+            _ => writeln!(out, "{value}")?,
+        }
+        Ok(())
+    }
+    let value = serde_json::to_value(data)?;
+    let catalog = I18nCatalog::new(locale);
+    if value.get("steered").is_some() || value.get("uplink_progress").is_some() {
+        return management::print_uplink(&mut out, serde_json::from_value(value)?, catalog);
+    }
+    fields(&mut out, &value, catalog, "", 0)
+}
+
 pub fn report_error(code: ExitStatusCode) -> std::process::ExitCode {
     eprintln!("{}", machine_error(code));
     code.into()
@@ -436,6 +580,17 @@ pub async fn dispatch_session(
     })
     .await
 }
+pub async fn dispatch_record(
+    ipc: &dyn DaemonIpc,
+    action: RecordCommand,
+) -> io::Result<IpcResponse> {
+    ipc.request(match action {
+        RecordCommand::Start => IpcRequest::RecordStart,
+        RecordCommand::Stop => IpcRequest::RecordStop,
+        RecordCommand::Status => IpcRequest::RecordStatus,
+    })
+    .await
+}
 pub async fn dispatch_uplink(
     ipc: &dyn DaemonIpc,
     action: UplinkCommand,
@@ -445,6 +600,19 @@ pub async fn dispatch_uplink(
         UplinkCommand::Prompt { name, text } => IpcRequest::UplinkPrompt { name, text },
         UplinkCommand::Cancel { job_ref } => IpcRequest::UplinkCancel {
             job_ref: JobRef(job_ref),
+        },
+        UplinkCommand::Steer { job_ref, text } => IpcRequest::UplinkSteer {
+            job_ref: JobRef(job_ref),
+            text,
+        },
+        UplinkCommand::Progress {
+            job_ref,
+            after,
+            limit,
+        } => IpcRequest::UplinkProgress {
+            job_ref: JobRef(job_ref),
+            after_seq: after,
+            limit,
         },
     })
     .await
@@ -525,5 +693,5 @@ pub async fn dispatch_self_check(
 mod management;
 pub use management::{
     DaemonProcess, ManagementError, dispatch_config, dispatch_credentials, dispatch_daemon,
-    dispatch_management, dispatch_provider, ipc_output,
+    dispatch_management, dispatch_provider, ipc_error_exit, ipc_output,
 };

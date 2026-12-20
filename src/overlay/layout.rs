@@ -1,6 +1,7 @@
 use super::*;
 use crate::daemon::{AgentPermissionDecision, AgentPermissionRequest};
 use crate::i18n::{I18nCatalog, Locale, MsgKey};
+use crate::recording::{RecordingState, RecordingStatus};
 use crate::ui_copy::*;
 use cosmic_text::{FontSystem, Weight};
 
@@ -70,6 +71,7 @@ pub(super) struct CardLayout {
     pub timer: Option<Rect>,
     pub detail: String,
     pub summary: Rect,
+    recording_summary: Rect,
     pub accept: &'static str,
     pub decline: &'static str,
     pub scroll: u32,
@@ -191,6 +193,14 @@ pub struct PillLayout {
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
+    pub(super) recording: Option<RecordingMark>,
+    live_width: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RecordingMark {
+    pub elapsed: String,
+    pub paused: bool,
 }
 
 pub(super) fn intersection(a: Rect, b: Rect) -> Option<Rect> {
@@ -331,6 +341,8 @@ impl PillLayout {
             permission: None,
             locale: options.locale,
             muted: false,
+            recording: None,
+            live_width: 0,
         };
         let stop_w = (34.
             + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
@@ -391,6 +403,7 @@ impl PillLayout {
                 44
             };
             l.bounds = rect(0, 0, px(w), px(h));
+            l.live_width = px(live_w);
             let control = |x: u32, width: u32| {
                 rect(
                     px(x),
@@ -444,6 +457,53 @@ impl PillLayout {
             }
         }
         l
+    }
+
+    /// Grow into the usable space to the left of Stop. Translate the local
+    /// controls by exactly the same physical pixels, even at fractional DPI.
+    pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
+        let available = self.bounds.x.abs_diff(self.host.x) + self.bounds.width;
+        let cap = ((448. * self.scale).round() as u32).min(available);
+        let extra = cap.saturating_sub(self.live_width);
+        let width = self.live_width + (extra as f32 * fraction).round() as u32;
+        let delta = width as i32 - self.bounds.width as i32;
+        self.bounds.x -= delta;
+        self.bounds.width = width;
+        self.status.width = self.status.width.saturating_add_signed(delta);
+        for control in self.editor.iter_mut().chain(&mut self.stop) {
+            control.x += delta;
+        }
+        width < cap
+    }
+
+    pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
+        self.recording = recording.is_active().then(|| RecordingMark {
+            elapsed: recording.formatted_elapsed(),
+            paused: recording.state == RecordingState::ProtectedPaused,
+        });
+    }
+
+    pub(super) fn reserve_recording(&mut self, state: &PillState) {
+        let px = |n: f32| (self.scale * n).round() as u32;
+        if let Some(card) = &mut self.card {
+            // Keep the original viewport and footer. Additional wrapped lines
+            // are reachable through the card's existing scroll region.
+            card.overflow += card
+                .recording_summary
+                .height
+                .saturating_sub(card.summary.height);
+            card.summary = card.recording_summary;
+            return;
+        }
+        // Use a second baseline in the leading zone. Neither the desktop
+        // bounds nor the local action targets depend on the elapsed digits.
+        self.status.height = self.bounds.height.saturating_sub(px(16.));
+        if *state == PillState::Editing
+            && let Some(field) = &mut self.editor
+        {
+            field.y = px(2.) as i32;
+            field.height = px(24.);
+        }
     }
 
     pub(super) fn radius(&self) -> u32 {
@@ -546,7 +606,14 @@ impl PillLayout {
         let footer =
             row_h + if stack { row_h + gap } else { 0 } + if separate { px(26) } else { 0 };
         let body = px(14) + head_h + px(4);
-        let detail_h = render::measure_text(fonts, &detail, Some(inner), s, Weight::NORMAL).1;
+        let mut summary = |width| {
+            let height = render::measure_text(fonts, &detail, Some(width), s, Weight::NORMAL).1;
+            rect(margin, body, width, height)
+        };
+        let full_summary = summary(inner);
+        // Leave space for the dot, HH:MM:SS and a gap, even in the first minute.
+        let recording_summary = summary(inner.saturating_sub(px(84)));
+        let detail_h = full_summary.height;
         let height = (body + detail_h + px(28) + footer).min(self.host.height);
         let bottom = height.saturating_sub(px(14) + row_h);
         let start = height.saturating_sub(px(14) + footer);
@@ -577,7 +644,8 @@ impl PillLayout {
         self.card = Some(CardLayout {
             title,
             detail,
-            summary: rect(margin, body, inner, detail_h),
+            summary: full_summary,
+            recording_summary,
             timer,
             accept,
             decline,

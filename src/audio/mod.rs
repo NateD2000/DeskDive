@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use futures::{future::BoxFuture, stream::BoxStream};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -15,9 +16,24 @@ pub use linux::LinuxAudio;
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
+pub mod tap;
 
 mod mock;
 pub use mock::MockAudio;
+pub use tap::{AudioTap, AudioTapFrame, TAP_MIC_RATE_HZ, TAP_PLAYBACK_RATE_HZ, TapSource};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceDeviceState {
+    #[default]
+    Healthy,
+    Recovering {
+        attempt: u8,
+    },
+    Degraded {
+        reason: String,
+    },
+}
 
 const QUEUE_DEPTH: usize = 8;
 const CAPTURE_SAMPLES: usize = 320;
@@ -32,16 +48,24 @@ pub use crate::models::Pcm;
 
 /// Open devices lazily, when a capture stream or playback is requested.
 pub fn platform_audio() -> Result<Arc<dyn AudioBackend>, AudioError> {
+    platform_audio_with_tap(None)
+}
+
+/// Open platform audio with an optional passive nonblocking tap observer.
+pub fn platform_audio_with_tap(
+    tap: Option<Arc<AudioTap>>,
+) -> Result<Arc<dyn AudioBackend>, AudioError> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(LinuxAudio::new()))
+        Ok(Arc::new(LinuxAudio::with_tap(tap)))
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        Ok(Arc::new(native::CpalAudio::default()))
+        Ok(Arc::new(native::CpalAudio::with_tap(tap)))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = tap;
         Err(AudioError::Unavailable(std::env::consts::OS.into()))
     }
 }
@@ -89,6 +113,9 @@ pub trait AudioBackend: Send + Sync {
     /// Discard both queued and currently playing samples on interruption.
     fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>>;
     fn is_playing(&self) -> bool;
+    fn voice_device_state(&self) -> VoiceDeviceState {
+        VoiceDeviceState::Healthy
+    }
 }
 
 #[derive(Debug, Error)]

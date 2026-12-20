@@ -1,5 +1,3 @@
-use tokio::time::Instant;
-
 use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
 use crate::control::ExecutionMode;
 use crate::models::{
@@ -54,16 +52,25 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
-    Review { review_id: u64, deadline: Instant },
+    Review { review_id: u64 },
     Block(Reason),
     RepeatBlocked,
 }
 
 pub(super) struct SafetyAdmission {
     pub review_id: u64,
-    pub timeout: Duration,
     pub repeated: bool,
     pub visual_context: bool,
+}
+
+// A risk check needs fresh evidence without replacing a caller's observation.
+async fn risk_capture(work: &mut Work) -> Result<super::Observation, ControlError> {
+    let request = work.capture_request.clone();
+    if work.last.is_some() {
+        work.capture_raw(request, None).await
+    } else {
+        work.capture(request).await
+    }
 }
 
 impl SafetyAdmission {
@@ -99,32 +106,29 @@ impl SafetyAdmission {
         };
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
-            // A coordinate proposal can need visual context. Never give the
-            // decider the client's or conversation's cached pixels. A separate
-            // risk capture must not replace the caller's geometry binding.
-            let frame = if self.visual_context
-                && matches!(
-                    update,
-                    Update::Ready(Action::Click {
-                        target: Target::Point(_),
-                        ..
-                    })
-                ) {
-                let request = work.capture_request.clone();
-                Some(if work.last.is_some() {
-                    work.capture_raw(request, None).await?.frame
-                } else {
-                    work.capture(request).await?.frame
-                })
-            } else {
-                None
+            let (editable, frame) = match update {
+                Update::Ready(Action::Text(_)) if mode == ExecutionMode::Standard => {
+                    // Focus evidence is optional: unavailable capture stays None (fail-closed)
+                    // instead of aborting before execution or post-action verification.
+                    let editable = match risk_capture(work).await {
+                        Ok(obs) => Some(gate::editable(&obs)),
+                        Err(ControlError::Desktop(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    (editable, None)
+                }
+                Update::Ready(Action::Click {
+                    target: Target::Point(_),
+                    ..
+                }) if self.visual_context => (None, Some(risk_capture(work).await?.frame)),
+                _ => (None, None),
             };
             let input = RiskInput {
                 update: update.clone(),
                 frame,
             };
             match work
-                .decide(|decider, ctx| decider.risk_escalation(ctx, input))
+                .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
                 .await
             {
                 Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
@@ -139,7 +143,6 @@ impl SafetyAdmission {
         }
         Ok(AdmissionDecision::Review {
             review_id: self.review_id,
-            deadline: Instant::now() + self.timeout,
         })
     }
 }

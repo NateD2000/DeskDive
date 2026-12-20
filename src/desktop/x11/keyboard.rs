@@ -3,6 +3,10 @@ use std::sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
 };
+use x11rb::{
+    connection::RequestConnection,
+    protocol::xkb::{self, ConnectionExt as _},
+};
 
 static REPEAT_GAP_MS: LazyLock<AtomicU64> = LazyLock::new(|| {
     AtomicU64::new(
@@ -77,6 +81,73 @@ fn char_symbol(ch: char) -> u32 {
     }
 }
 
+pub(crate) fn symbol_char(sym: u32) -> Option<char> {
+    // X11's legacy Cyrillic block is in KOI order, not Unicode order.
+    const CYRILLIC: &str = concat!(
+        "ђѓёєѕіїјљњћќґўџ№ЂЃЁЄЅІЇЈЉЊЋЌҐЎЏ",
+        "юабцдефгхийклмнопярстужвьызшэщчъ",
+        "ЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ"
+    );
+    match sym {
+        0x20..=0x7e | 0xa0..=0xff | 0x01000000..=0x0110ffff => char::from_u32(sym & 0x00ffffff),
+        0x06a1..=0x06ff => CYRILLIC.chars().nth((sym - 0x06a1) as usize),
+        _ => None,
+    }
+}
+
+pub(crate) fn enable_xkb(conn: &RustConnection) -> bool {
+    conn.xkb_use_extension(1, 0)
+        .is_ok_and(|cookie| cookie.reply().is_ok_and(|reply| reply.supported))
+}
+
+fn keysyms(conn: &RustConnection, first: u8, count: u8) -> XResult<Vec<xkb::KeySymMap>> {
+    let reply = conn
+        .send_trait_request_with_reply(xkb::GetMapRequest {
+            device_spec: xkb::ID::USE_CORE_KBD.into(),
+            partial: xkb::MapPart::KEY_SYMS,
+            first_key_sym: first,
+            n_key_syms: count,
+            ..Default::default()
+        })?
+        .reply()?;
+    reply.map.syms_rtrn.ok_or_else(|| "XKB keysyms".into())
+}
+
+fn levels(key: &xkb::KeySymMap, group: u8) -> &[u32] {
+    // One-group keys (including temporary bindings) are shared by all layouts.
+    let width = usize::from(key.width);
+    let start = if key.syms.len() <= width {
+        0
+    } else {
+        usize::from(group) * width
+    };
+    key.syms
+        .get(start..start + width.min(2))
+        .unwrap_or_default()
+}
+
+fn lookup_group(
+    keys: &[xkb::KeySymMap],
+    first: u8,
+    active: u8,
+    ch: char,
+) -> Option<(u8, bool, i16)> {
+    let sym = char_symbol(ch);
+    let find = |group| {
+        keys.iter().enumerate().find_map(|(i, key)| {
+            let level = levels(key, group)
+                .iter()
+                .position(|&s| s == sym || symbol_char(s) == Some(ch))?;
+            Some((
+                first + i as u8,
+                level == 1,
+                i16::from(group) - i16::from(active),
+            ))
+        })
+    };
+    find(active).or_else(|| (0..4).filter(|&g| g != active).find_map(find))
+}
+
 struct Map {
     first: u8,
     reply: xproto::GetKeyboardMappingReply,
@@ -139,8 +210,29 @@ pub(super) fn key(conn: &RustConnection, key: &str, pressed: bool) -> Result<(),
     send(conn, code, pressed).map_err(backend)
 }
 
-fn tap(conn: &RustConnection, code: u8) -> XResult<()> {
-    send(conn, code, true)?;
+fn latch(conn: &RustConnection, delta: i16) -> XResult<()> {
+    conn.send_trait_request_without_reply(xkb::LatchLockStateRequest {
+        device_spec: xkb::ID::USE_CORE_KBD.into(),
+        latch_group: true,
+        group_latch: delta as u16,
+        ..Default::default()
+    })?
+    .check()?;
+    Ok(())
+}
+
+fn tap(conn: &RustConnection, code: u8, delta: i16) -> XResult<()> {
+    // A relative latch is consumed by the next key press without changing
+    // the user's group lock. Never yield between the latch and that press.
+    if delta != 0 {
+        latch(conn, delta)?;
+    }
+    if let Err(e) = send(conn, code, true) {
+        if delta != 0 {
+            let _ = latch(conn, -delta);
+        }
+        return Err(e);
+    }
     send(conn, code, false)
 }
 
@@ -178,9 +270,10 @@ impl TemporaryKeys<'_> {
     async fn finish_batch(&mut self) -> XResult<()> {
         if !self.active.is_empty() {
             // XTest acknowledges server delivery before the receiving client
-            // handles MappingNotify. Allow two 60 Hz event-loop iterations,
-            // once per batch. No blocking sleep on the Tokio worker.
-            tokio::time::sleep(std::time::Duration::from_millis(34)).await;
+            // handles MappingNotify and repaints CJK/emoji text. Allow enough
+            // time for busy X11 clients once per batch. No blocking sleep on
+            // the Tokio worker.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             self.restore()?;
         }
         Ok(())
@@ -230,17 +323,33 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         active: Vec::new(),
         width: map.reply.keysyms_per_keycode,
     };
-    let caps = conn
-        .query_pointer(root)?
-        .reply()?
-        .mask
-        .contains(KeyButMask::LOCK);
+    let (keys, active, caps) = if enable_xkb(conn) {
+        let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
+        let keys = keysyms(conn, map.first, conn.setup().max_keycode - map.first + 1)?;
+        (
+            Some(keys),
+            u8::from(state.group),
+            state.mods.contains(xproto::ModMask::LOCK),
+        )
+    } else {
+        let caps = conn
+            .query_pointer(root)?
+            .reply()?
+            .mask
+            .contains(KeyButMask::LOCK);
+        (None, 0, caps)
+    };
     let mut previous = None;
     for ch in text.chars() {
-        let sym = char_symbol(ch);
-        let (code, shift) = match map.lookup(sym) {
-            Some((code, shift)) => (code, shift ^ (ch.is_alphabetic() && caps)),
-            None => (temporary.bind(sym).await?, false),
+        let stroke = match &keys {
+            Some(keys) => lookup_group(keys, map.first, active, ch),
+            None => map
+                .lookup(char_symbol(ch))
+                .map(|(code, shift)| (code, shift, 0)),
+        };
+        let (code, shift, delta) = match stroke {
+            Some((code, shift, delta)) => (code, shift ^ (ch.is_alphabetic() && caps), delta),
+            None => (temporary.bind(char_symbol(ch)).await?, false, 0),
         };
         // X clients can coalesce adjacent release/press pairs as autorepeat.
         // Wait before pressing Shift so cancellation cannot strand a modifier.
@@ -252,11 +361,11 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         if shift {
             let (modifier, _) = map.lookup(SHIFT).ok_or("XK_Shift_L")?;
             send(conn, modifier, true)?;
-            let result = tap(conn, code);
+            let result = tap(conn, code, delta);
             send(conn, modifier, false)?;
             result?;
         } else {
-            tap(conn, code)?;
+            tap(conn, code, delta)?;
         }
         tokio::task::yield_now().await;
     }
@@ -265,22 +374,32 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
 
 /// Resolve the key right when the editor receives it, including remapped
 /// Unicode keysyms. Only used while the Pill owns keyboard focus.
-pub(crate) fn editor_symbol(conn: &RustConnection, code: u8, state: KeyButMask) -> XResult<u32> {
-    let mapping = conn.get_keyboard_mapping(code, 1)?.reply()?;
-    let base = mapping.keysyms[0];
+pub(crate) fn editor_symbol(
+    conn: &RustConnection,
+    code: u8,
+    state: KeyButMask,
+    xkb: bool,
+) -> XResult<u32> {
+    if !xkb {
+        let mapping = conn.get_keyboard_mapping(code, 1)?.reply()?;
+        return Ok(editor_level(&mapping.keysyms, state));
+    }
+    // XkbGroupForCoreState: use the group at key-down, even after a latch expires.
+    let group = ((u16::from(state) >> 13) & 3) as u8;
+    let keys = keysyms(conn, code, 1)?;
+    let key = keys.first().ok_or("XKB keysyms")?;
+    Ok(editor_level(levels(key, group), state))
+}
+
+fn editor_level(row: &[u32], state: KeyButMask) -> u32 {
+    let base = row.first().copied().unwrap_or_default();
     let shifted = state.contains(KeyButMask::SHIFT)
-        ^ (state.contains(KeyButMask::LOCK)
-            && char::from_u32(base).is_some_and(char::is_alphabetic));
-    Ok(if shifted {
-        mapping
-            .keysyms
-            .get(1)
-            .copied()
-            .filter(|&v| v != 0)
-            .unwrap_or(base)
+        ^ (state.contains(KeyButMask::LOCK) && symbol_char(base).is_some_and(char::is_alphabetic));
+    if shifted {
+        row.get(1).copied().filter(|&v| v != 0).unwrap_or(base)
     } else {
         base
-    })
+    }
 }
 
 #[cfg(test)]
@@ -303,5 +422,30 @@ mod tests {
         assert_eq!(symbol("F25"), None);
         assert_eq!(char_symbol('é'), 0xe9);
         assert_eq!(char_symbol('界'), 0x0100754c);
+    }
+
+    #[test]
+    fn xkb_group_stride_skips_altgr_levels_and_prefers_the_active_layout() {
+        let keys = [xkb::KeySymMap {
+            width: 4,
+            group_info: 3,
+            syms: vec![
+                0x60, 0x7e, 0x06a3, 0x06b3, 0x06a3, 0x06b3, 0, 0, 0x60, 0x7e, 0, 0,
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(lookup_group(&keys, 49, 0, 'ё'), Some((49, false, 1)));
+        assert_eq!(lookup_group(&keys, 49, 2, 'Ё'), Some((49, true, -1)));
+        assert_eq!(lookup_group(&keys, 49, 2, '~'), Some((49, true, 0)));
+        assert_eq!(lookup_group(&keys, 49, 2, '界'), None);
+        let ru = levels(&keys[0], 1);
+        for (state, expected) in [
+            (KeyButMask::default(), 'ё'),
+            (KeyButMask::SHIFT, 'Ё'),
+            (KeyButMask::LOCK, 'Ё'),
+            (KeyButMask::LOCK | KeyButMask::SHIFT, 'ё'),
+        ] {
+            assert_eq!(symbol_char(editor_level(ru, state)), Some(expected));
+        }
     }
 }

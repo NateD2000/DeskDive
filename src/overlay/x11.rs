@@ -51,6 +51,7 @@ fn backend(error: impl std::fmt::Display) -> OverlayError {
 
 pub(super) struct Windows {
     conn: Rc<RustConnection>,
+    xkb: bool,
     screen: usize,
     root: Window,
     canvas: Layer,
@@ -538,6 +539,7 @@ impl Windows {
         Ok(Self {
             wake_rx,
             wake_tx: Arc::new(wake_tx),
+            xkb: keyboard::enable_xkb(&conn),
             conn: Rc::new(conn),
             screen,
             root,
@@ -878,17 +880,16 @@ impl Windows {
                     {
                         continue;
                     }
-                    let sym = keyboard::editor_symbol(&self.conn, e.detail, e.state)?;
+                    let sym = keyboard::editor_symbol(&self.conn, e.detail, e.state, self.xkb)?;
                     match sym {
                         keyboard::RETURN | 0xff8d => inputs.push(UiInput::Enter),
                         keyboard::BACKSPACE => inputs.push(UiInput::Backspace),
                         keyboard::ESCAPE => inputs.push(UiInput::Escape),
-                        0x20..=0x7e | 0xa0..=0xff | 0x01000000..=0x0110ffff => {
-                            if let Some(ch) = char::from_u32(sym & 0x00ffffff) {
+                        _ => {
+                            if let Some(ch) = keyboard::symbol_char(sym) {
                                 inputs.push(UiInput::Text(ch.to_string()));
                             }
                         }
-                        _ => {}
                     }
                 }
                 Event::FocusOut(e)

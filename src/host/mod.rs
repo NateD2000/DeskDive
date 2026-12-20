@@ -1,5 +1,6 @@
 pub mod ipc;
 pub mod local;
+pub mod observation;
 
 pub use ipc::IpcHost;
 pub use local::LocalHost;
@@ -153,6 +154,37 @@ pub struct HostObservation {
     pub pointer: Option<PointerState>,
 }
 
+/// Client-held pre-JPEG differential viewport comparison token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObserveToken {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_id: Option<String>,
+    pub bounds: Rect,
+    pub topology_hash: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<PointerState>,
+    pub raw_digest: u128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObserveResult {
+    Full(HostObservation),
+    Unchanged {
+        observation_id: u64,
+        bounds: Rect,
+        monitors: Vec<MonitorInfo>,
+        active_window: Option<WindowInfo>,
+        pointer: Option<PointerState>,
+        digest: u128,
+    },
+}
+
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error("Control busy (owned by {0:?})")]
@@ -178,6 +210,14 @@ pub trait Host: Send + Sync {
         request: CaptureRequest,
         roi: Option<Rect>,
     ) -> BoxFuture<'_, Result<HostObservation, HostError>>;
+    fn observe_since(
+        &self,
+        request: CaptureRequest,
+        roi: Option<Rect>,
+        _since: Option<ObserveToken>,
+    ) -> BoxFuture<'_, Result<ObserveResult, HostError>> {
+        Box::pin(async move { self.observe(request, roi).await.map(ObserveResult::Full) })
+    }
     fn submit(
         &self,
         owner: Option<GrantOwner>,

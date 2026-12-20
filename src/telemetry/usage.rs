@@ -1,4 +1,52 @@
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use serde::{Deserialize, Serialize};
+
+use super::{TelemetryEvent, TelemetrySink};
+use crate::models::{CapabilityRole, UsageSink, brain::Usage};
+
+/// Attach to the same SessionMeter as the model bundle. Brain already has
+/// a cumulative owner ledger, including frame skips and saved calls.
+pub fn auxiliary_usage_sink(ledger: Arc<dyn TelemetrySink>) -> UsageSink {
+    Arc::new(move |event| {
+        if event.role == CapabilityRole::Brain {
+            return;
+        }
+        let record = UsageRecord {
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            role: event.role.as_str().into(),
+            provider: ledger_id(&event.provider),
+            model: ledger_id(event.model.as_deref().unwrap_or("unknown")),
+            micro_usd: event.cost_micro_usd,
+            ..UsageRecord::counts(event.usage)
+        }
+        .with_totals();
+        if let Err(error) = ledger.record(TelemetryEvent::Usage(record)) {
+            tracing::warn!(kind = ?error.kind(), "Could not write auxiliary usage");
+        }
+    })
+}
+
+fn ledger_id(value: &str) -> String {
+    let mut id = String::new();
+    if !value.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        id.push('x');
+    }
+    id.extend(value.chars().take(96 - id.len()).map(|c| {
+        if c.is_ascii_alphanumeric() || "-_.:".contains(c) {
+            c
+        } else {
+            '_'
+        }
+    }));
+    id
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -47,6 +95,16 @@ impl UsageRecord {
             role: role.into(),
             provider,
             model,
+            decider_calls_saved,
+            bytes_avoided,
+            micro_usd,
+            ..Self::counts(usage)
+        }
+        .with_totals()
+    }
+
+    fn counts(usage: Usage) -> Self {
+        Self {
             input_tokens: usage.input_tokens,
             text_input_tokens: usage.text_input_tokens,
             image_input_tokens: usage.image_input_tokens,
@@ -60,13 +118,10 @@ impl UsageRecord {
             audio_output_tokens: usage.audio_output_tokens,
             images_sent: usage.images_sent,
             frames_skipped: usage.frames_skipped,
-            decider_calls_saved,
-            bytes_avoided,
             retries: usage.retries,
             rotations: usage.rotations,
-            micro_usd,
+            ..Self::default()
         }
-        .with_totals()
     }
 
     /// Ollama can supply only modality counts. Explicit totals already

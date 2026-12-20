@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{RgbImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
 
 use crate::{control::ResultMsg, models::ModelError};
@@ -62,25 +62,44 @@ pub(in crate::models) async fn realtime_jpeg(
     encode(frame, limit, 256 * 1024).await
 }
 
+fn fit_dimensions(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    let ratio = (f64::from(limit) / f64::from(width)).min(f64::from(limit) / f64::from(height));
+    let new_w = ((f64::from(width) * ratio).round() as u32).max(1);
+    let new_h = ((f64::from(height) * ratio).round() as u32).max(1);
+    (new_w, new_h)
+}
+
+fn rgba_to_rgb(frame: &RgbaImage) -> RgbImage {
+    let mut rgb = Vec::with_capacity(frame.width() as usize * frame.height() as usize * 3);
+    for px in frame.as_raw().as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    RgbImage::from_raw(frame.width(), frame.height(), rgb)
+        .expect("rgb buffer length matches image dimensions")
+}
+
 async fn encode(frame: Arc<RgbaImage>, limit: u32, max_bytes: usize) -> Result<String, ModelError> {
     tokio::task::spawn_blocking(move || {
-        if frame.width() == 0 || frame.height() == 0 {
+        let (width, height) = frame.dimensions();
+        if width == 0 || height == 0 {
             return Err(ModelError::Protocol("Empty screen capture".into()));
         }
-        let image = DynamicImage::ImageRgba8(Arc::unwrap_or_clone(frame));
-        let image = if image.width().max(image.height()) > limit {
-            image.resize(limit, limit, FilterType::Triangle)
+        let mut rgb = if width.max(height) > limit {
+            let (new_w, new_h) = fit_dimensions(width, height, limit);
+            let resized =
+                image::imageops::resize(frame.as_ref(), new_w, new_h, FilterType::Triangle);
+            rgba_to_rgb(&resized)
         } else {
-            image
+            rgba_to_rgb(frame.as_ref())
         };
-        let mut rgb = image.into_rgb8();
+        let mut bytes = Vec::with_capacity(64 * 1024);
         loop {
-            let mut bytes = Vec::new();
+            bytes.clear();
             JpegEncoder::new_with_quality(&mut bytes, 85)
                 .encode_image(&rgb)
                 .map_err(|_| ModelError::Protocol("Cannot encode screen capture".into()))?;
             if bytes.len().div_ceil(3) * 4 <= max_bytes {
-                return Ok(STANDARD.encode(bytes));
+                return Ok(STANDARD.encode(&bytes));
             }
             rgb = image::imageops::resize(
                 &rgb,
@@ -110,4 +129,49 @@ pub(in crate::models) fn pcm(encoded: &str) -> Result<crate::models::Pcm, ModelE
         .iter()
         .map(|s| i16::from_le_bytes(*s))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::DynamicImage;
+
+    #[tokio::test]
+    async fn jpeg_encoding_matches_dynamic_image_reference_for_shared_frames() {
+        for ((w, h), limit) in [
+            ((1920, 1080), 1024),
+            ((1080, 1920), 1024),
+            ((1366, 768), 1024),
+            ((640, 480), 1024),
+            ((1, 500), 100),
+        ] {
+            let raw = RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xff) as u8,
+                    ((x.wrapping_add(y).wrapping_mul(13)) & 0xff) as u8,
+                    ((y.wrapping_mul(7)) & 0xff) as u8,
+                    255,
+                ])
+            });
+            let shared = Arc::new(raw);
+            let _keep_shared = Arc::clone(&shared);
+
+            let actual = jpeg(Arc::clone(&shared), limit).await.unwrap();
+
+            let dyn_img = DynamicImage::ImageRgba8(Arc::unwrap_or_clone(shared));
+            let dyn_img = if dyn_img.width().max(dyn_img.height()) > limit {
+                dyn_img.resize(limit, limit, FilterType::Triangle)
+            } else {
+                dyn_img
+            };
+            let rgb = dyn_img.into_rgb8();
+            let mut ref_bytes = Vec::new();
+            JpegEncoder::new_with_quality(&mut ref_bytes, 85)
+                .encode_image(&rgb)
+                .unwrap();
+            let expected = STANDARD.encode(ref_bytes);
+
+            assert_eq!(actual, expected, "JPEG mismatch for {w}x{h} limit={limit}");
+        }
+    }
 }

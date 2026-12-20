@@ -1159,6 +1159,80 @@ mod x11_tests {
         conn.destroy_window(client).unwrap().check().unwrap();
     }
 
+    async fn grouped_text(conn: &RustConnection, pill: Window, d: &X11Desktop, id: u64) -> String {
+        use x11rb::{
+            connection::RequestConnection,
+            protocol::{
+                xkb::{self, ConnectionExt as _, Group, ID},
+                xproto::{ChangeWindowAttributesAux, ModMask},
+            },
+        };
+        // Exercise both layout orders in the two isolated Xvfb sessions.
+        let layout = if d.uses_shm() { "us,ru" } else { "ru,us" };
+        let result = std::process::Command::new("setxkbmap")
+            .args(["-layout", layout])
+            .status();
+        if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping grouped keyboard test because setxkbmap is unavailable.");
+            return String::new();
+        }
+        assert!(result.unwrap().success());
+        assert!(
+            conn.xkb_use_extension(1, 0)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .supported
+        );
+        conn.change_window_attributes(
+            pill,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let kbd = ID::USE_CORE_KBD.into();
+        let sample = "Ёёё Привет Русский ЙЩЪЫ Aa";
+        for (active, caps) in [(Group::M1, ModMask::default()), (Group::M2, ModMask::LOCK)] {
+            conn.send_trait_request_without_reply(xkb::LatchLockStateRequest {
+                device_spec: kbd,
+                affect_mod_locks: ModMask::LOCK,
+                mod_locks: caps,
+                lock_group: true,
+                group_lock: active,
+                ..Default::default()
+            })
+            .unwrap()
+            .check()
+            .unwrap();
+            let started = Instant::now();
+            apply(d, id, Primitive::Text(sample.into())).await.unwrap();
+            // Ёёё, сс and Aa all use adjacent identical physical codes.
+            assert!(started.elapsed() >= Duration::from_millis(4 * 25));
+            let state = conn.xkb_get_state(kbd).unwrap().reply().unwrap();
+            assert_eq!(state.group, active);
+            assert_eq!(state.locked_group, active);
+            assert_eq!(state.latched_group, 0);
+            assert_eq!(state.locked_mods & ModMask::LOCK, caps);
+
+            // Check native keys independently of the Pill's own decoder. In
+            // the Xvfb evdev map 49 is grave/ё, 38 is a/ф and 50 is Shift_L.
+            let keys: Vec<_> = std::iter::from_fn(|| conn.poll_for_event().unwrap())
+                .filter_map(|event| match event {
+                    Event::KeyPress(e) if e.event == pill && e.detail != 50 => {
+                        Some((e.detail, (u16::from(e.state) >> 13) & 3))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let ru = u16::from(layout.starts_with("us"));
+            assert_eq!(keys.len(), sample.chars().count());
+            assert_eq!(&keys[..3], &[(49, ru); 3], "{layout} {active:?}");
+            assert_eq!(&keys[keys.len() - 2..], &[(38, 1 - ru); 2]);
+        }
+        sample.repeat(2)
+    }
+
     async fn isolated_hud(conn: &RustConnection, root: Window, d: &X11Desktop) {
         let cm = conn
             .intern_atom(false, b"_NET_WM_CM_S0")
@@ -1306,6 +1380,8 @@ mod x11_tests {
         s.pill = PillState::Editing;
         overlay.present(s.clone()).await.unwrap();
         assert_eq!(focus(), pill);
+        X11Desktop::set_repeat_key_gap_ms(25);
+        let prefix = grouped_text(conn, pill, d, id).await;
         let map = || {
             conn.get_keyboard_mapping(8, 248)
                 .unwrap()
@@ -1314,7 +1390,6 @@ mod x11_tests {
                 .keysyms
         };
         let initial_map = map();
-        X11Desktop::set_repeat_key_gap_ms(25);
         let started = Instant::now();
         let message = "hello bookkeeper Ab界界面操作测试😀字Ω";
         apply(d, id, Primitive::Text(format!("{message}!")))
@@ -1335,7 +1410,7 @@ mod x11_tests {
         }
         assert_eq!(
             next_overlay(&mut events).await,
-            OverlayEvent::SubmitCommand(message.into())
+            OverlayEvent::SubmitCommand(format!("{prefix}{message}"))
         );
         assert_eq!(focus(), target);
         assert!(

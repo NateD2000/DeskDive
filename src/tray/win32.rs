@@ -1,7 +1,7 @@
 //! The hidden top-level window receives Explorer's TaskbarCreated broadcast.
 use crate::{
     i18n::{I18nCatalog, MsgKey},
-    overlay::panel::QuickPanel,
+    overlay::panel::{PanelAction, QuickPanel},
     tray::TrayAvailability,
 };
 use tokio::sync::watch;
@@ -26,6 +26,28 @@ pub(crate) fn replay_label(panel: &QuickPanel) -> Option<(&'static str, uuid::Uu
     };
     let catalog = I18nCatalog::new(panel.settings.locale);
     Some((catalog.text(MsgKey::BtnReplay), id, ts))
+}
+
+type MenuItem = (&'static str, PanelAction);
+
+pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
+    let [open, console, quit] = labels(panel);
+    let mut items = vec![
+        (open, PanelAction::TogglePanel),
+        (console, PanelAction::OpenConsole),
+        (quit, PanelAction::Quit),
+    ];
+    if let Some((label, session_id, timestamp_ms)) = replay_label(panel) {
+        items.push((
+            label,
+            PanelAction::ReplayHistory {
+                session_id,
+                timestamp_ms,
+            },
+        ));
+    }
+    items.extend(panel.recording_action());
+    items
 }
 
 pub(crate) fn taskbar_created(
@@ -86,10 +108,7 @@ pub use os::start;
 #[cfg(target_os = "windows")]
 mod os {
     use super::*;
-    use crate::{
-        overlay::panel::PanelAction,
-        tray::{NoopTrayHost, TrayHost},
-    };
+    use crate::tray::{NoopTrayHost, TrayHost};
     use futures::stream::{self, BoxStream};
     use std::{
         cell::{Cell, OnceCell},
@@ -119,8 +138,7 @@ mod os {
 
     const CALLBACK: u32 = WM_APP + 2;
     const PING: u32 = WM_APP + 3;
-    type Labels = [&'static str; 3];
-    type MenuState = (Labels, Option<(&'static str, uuid::Uuid, u64)>, String);
+    type MenuState = (Vec<MenuItem>, String);
 
     struct Host {
         hwnd: isize,
@@ -150,7 +168,7 @@ mod os {
         }
         fn update(&self, panel: QuickPanel) -> std::io::Result<()> {
             self.menu
-                .send_replace((labels(&panel), replay_label(&panel), panel.tray_tooltip()));
+                .send_replace((menu_items(&panel), panel.tray_tooltip()));
             unsafe { PostMessageW(self.hwnd as HWND, PING, 0, 0) };
             Ok(())
         }
@@ -170,8 +188,7 @@ mod os {
         let (status, rx) = watch::channel(TrayAvailability::Unavailable);
         let (actions, _) = broadcast::channel(32);
         let (menu, items) = watch::channel((
-            labels(&QuickPanel::default()),
-            None,
+            menu_items(&QuickPanel::default()),
             QuickPanel::default().tray_tooltip(),
         ));
         let sender = actions.clone();
@@ -215,7 +232,7 @@ mod os {
             let mut data = self.data;
             // szTip is fixed-size. Never cut an astral character in half.
             let mut tip = Vec::with_capacity(data.szTip.len());
-            for c in self.items.borrow().2.chars() {
+            for c in self.items.borrow().1.chars() {
                 if tip.len() + c.len_utf16() >= data.szTip.len() {
                     break;
                 }
@@ -251,20 +268,12 @@ mod os {
                 WM_LBUTTONUP | NIN_SELECT => PanelAction::TogglePanel,
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     // Release the watch borrow before entering the modal menu loop.
-                    let (items, replay, _) = *self.items.borrow();
-                    match popup(self.data.hWnd, items, replay.map(|(l, _, _)| l)) {
-                        1 => PanelAction::TogglePanel,
-                        2 => PanelAction::OpenConsole,
-                        3 => PanelAction::Quit,
-                        4 => match replay {
-                            Some((_, session_id, timestamp_ms)) => PanelAction::ReplayHistory {
-                                session_id,
-                                timestamp_ms,
-                            },
-                            None => return,
-                        },
-                        _ => return,
-                    }
+                    let items = self.items.borrow().0.clone();
+                    let choice = popup(self.data.hWnd, &items);
+                    let Some((_, action)) = items.get((choice - 1) as usize) else {
+                        return;
+                    };
+                    action.clone()
                 }
                 _ => return,
             };
@@ -302,7 +311,7 @@ mod os {
         })
     }
 
-    fn popup(hwnd: HWND, items: Labels, replay: Option<&'static str>) -> i32 {
+    fn popup(hwnd: HWND, items: &[MenuItem]) -> i32 {
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt) == 0 {
@@ -312,16 +321,9 @@ mod os {
             if menu.is_null() {
                 return 0;
             }
-            for (index, label) in items.iter().enumerate() {
+            for (index, (label, _)) in items.iter().enumerate() {
                 let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
                 if AppendMenuW(menu, MF_STRING, index + 1, wide.as_ptr()) == 0 {
-                    DestroyMenu(menu);
-                    return 0;
-                }
-            }
-            if let Some(label) = replay {
-                let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
-                if AppendMenuW(menu, MF_STRING, 4, wide.as_ptr()) == 0 {
                     DestroyMenu(menu);
                     return 0;
                 }

@@ -44,7 +44,13 @@ struct Plasma {
     watcher: kwin::OutputWatcher,
     outputs: Vec<LogicalOutput>,
     monitors: Vec<WaylandMonitor>,
-    tool: CaptureTool,
+    source: OutputCapture,
+}
+
+enum OutputCapture {
+    Grim,
+    KWin(KWinWorker),
+    Spectacle,
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -613,79 +619,130 @@ struct KWinCapture {
     scale: f64,
 }
 
-/// Capture all requested screens with one runtime and one D-Bus connection.
-/// The caller supplies one deadline shared by every monitor in this frame.
-fn kwin_capture_screens(
-    screens: &[String],
+type KWinFrames = Result<HashMap<String, KWinCapture>, DesktopError>;
+
+struct KWinRequest {
+    screens: Vec<String>,
     deadline: Instant,
-) -> Result<Vec<(String, KWinCapture)>, DesktopError> {
-    if screens.is_empty() {
-        return Ok(Vec::new());
-    }
-    if deadline <= Instant::now() {
-        return Err(kwin_timeout());
-    }
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let names = screens.to_vec();
-    std::thread::Builder::new()
-        .name("kwin-screenshot".into())
-        .spawn(move || {
-            let result = (|| {
-                let runtime = capture_runtime()?;
-                let result = runtime.block_on(async {
-                    let connection = match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        zbus::Connection::session(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(connection)) => connection,
-                        Ok(Err(error)) => {
-                            return Err(DesktopError::Unavailable(format!(
-                                "KWin ScreenShot2 cannot connect to the session bus: {error}"
-                            )));
-                        }
-                        Err(_) => return Err(kwin_timeout()),
-                    };
-                    let mut output = Vec::with_capacity(names.len());
-                    for screen in &names {
-                        if Instant::now() >= deadline {
-                            return Err(kwin_timeout());
-                        }
-                        let call = tokio::time::timeout_at(
-                            tokio::time::Instant::from_std(deadline),
-                            kwin_call_once(&connection, screen),
-                        )
-                        .await;
-                        let (stream, meta) = match call {
-                            Ok(Ok(reply)) => reply,
-                            Ok(Err(KWinCallError::NotAuthorized(error))) => {
-                                return Err(kwin_unauthorized_error(&error));
-                            }
-                            Ok(Err(KWinCallError::Failed(error))) => return Err(error),
-                            Err(_) => return Err(kwin_timeout()),
-                        };
-                        let data = read_kwin_stream(stream, &meta, deadline)?;
-                        let image = decode_kwin_frame(meta, data)?;
-                        output.push((
-                            screen.clone(),
-                            KWinCapture {
-                                image,
-                                scale: meta.scale,
-                            },
-                        ));
-                    }
-                    Ok(output)
-                });
-                drop(runtime);
-                result
-            })();
-            let _ = sender.send(result);
+    reply: mpsc::SyncSender<KWinFrames>,
+}
+
+/// Plasma serializes observations. Keep one runtime and bus for the session,
+/// with one pending request at most if a previous caller timed out.
+struct KWinWorker {
+    requests: Option<tokio::sync::mpsc::Sender<KWinRequest>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KWinWorker {
+    fn start(bus: zbus::connection::Builder<'static>) -> Result<Self, DesktopError> {
+        let (requests, mut queue) = tokio::sync::mpsc::channel::<KWinRequest>(1);
+        let thread = std::thread::Builder::new()
+            .name("kwin-screenshot".into())
+            .spawn(move || {
+                let result =
+                    capture_runtime().and_then(|rt| rt.block_on(Self::run(bus, &mut queue)));
+                // Preserve the initial bus error for the monitor probe, which
+                // decides whether to try the portal.
+                if let Err(error) = result
+                    && let Some(request) = queue.blocking_recv()
+                {
+                    let _ = request.reply.send(Err(error));
+                }
+            })
+            .map_err(|e| DesktopError::Backend(format!("cannot start KWin capture thread: {e}")))?;
+        Ok(Self {
+            requests: Some(requests),
+            thread: Some(thread),
         })
-        .map_err(|e| DesktopError::Backend(format!("cannot start KWin capture thread: {e}")))?;
-    receiver
-        .recv()
-        .map_err(|_| DesktopError::Backend("KWin ScreenShot2 worker stopped unexpectedly".into()))?
+    }
+
+    async fn run(
+        bus: zbus::connection::Builder<'static>,
+        queue: &mut tokio::sync::mpsc::Receiver<KWinRequest>,
+    ) -> Result<(), DesktopError> {
+        let connection = tokio::time::timeout(KWIN_TIMEOUT, bus.build())
+            .await
+            .map_err(|_| kwin_timeout())?
+            .map_err(|error| {
+                DesktopError::Unavailable(format!(
+                    "KWin ScreenShot2 cannot connect to the session bus: {error}"
+                ))
+            })?;
+        while let Some(request) = queue.recv().await {
+            let frames = kwin_capture_screens(&connection, request.screens, request.deadline).await;
+            let _ = request.reply.send(frames);
+        }
+        Ok(())
+    }
+
+    fn capture(&self, screens: Vec<String>) -> KWinFrames {
+        let deadline = Instant::now() + KWIN_TIMEOUT;
+        let (reply, result) = mpsc::sync_channel(1);
+        let stopped =
+            || DesktopError::Backend("KWin ScreenShot2 worker stopped unexpectedly".into());
+        self.requests
+            .as_ref()
+            .unwrap()
+            .try_send(KWinRequest {
+                screens,
+                deadline,
+                reply,
+            })
+            .map_err(|err| match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => kwin_timeout(),
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => stopped(),
+            })?;
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => kwin_timeout(),
+                mpsc::RecvTimeoutError::Disconnected => stopped(),
+            })?
+    }
+}
+
+impl Drop for KWinWorker {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One deadline covers all native-resolution monitors in the frame.
+async fn kwin_capture_screens(
+    connection: &zbus::Connection,
+    screens: Vec<String>,
+    deadline: Instant,
+) -> KWinFrames {
+    let mut output = HashMap::with_capacity(screens.len());
+    for screen in screens {
+        if Instant::now() >= deadline {
+            return Err(kwin_timeout());
+        }
+        let call =
+            tokio::time::timeout_at(deadline.into(), kwin_call_once(connection, &screen)).await;
+        let (stream, meta) = match call {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(KWinCallError::NotAuthorized(error))) => {
+                return Err(kwin_unauthorized_error(&error));
+            }
+            Ok(Err(KWinCallError::Failed(error))) => return Err(error),
+            Err(_) => return Err(kwin_timeout()),
+        };
+        let data = read_kwin_stream(stream, &meta, deadline)?;
+        let image = decode_kwin_frame(meta, data)?;
+        output.insert(
+            screen,
+            KWinCapture {
+                image,
+                scale: meta.scale,
+            },
+        );
+    }
+    Ok(output)
 }
 
 fn read_kwin_stream(
@@ -995,11 +1052,11 @@ fn fallback_monitors_from_outputs(
     )
 }
 
-fn init_kwin_monitors(outputs: &[LogicalOutput]) -> Result<Vec<WaylandMonitor>, DesktopError> {
-    let deadline = Instant::now() + KWIN_TIMEOUT;
-    let names: Vec<String> = outputs.iter().map(|output| output.name.clone()).collect();
-    let captures = kwin_capture_screens(&names, deadline)?;
-    let by_name: HashMap<String, KWinCapture> = captures.into_iter().collect();
+fn init_kwin_monitors(
+    worker: &KWinWorker,
+    outputs: &[LogicalOutput],
+) -> Result<Vec<WaylandMonitor>, DesktopError> {
+    let by_name = worker.capture(outputs.iter().map(|output| output.name.clone()).collect())?;
     let mut facts = Vec::with_capacity(outputs.len());
     for output in outputs {
         let captured = by_name.get(&output.name).ok_or_else(|| {
@@ -1093,24 +1150,20 @@ fn capture_targets(
 }
 
 fn capture_kwin_region(
+    worker: &KWinWorker,
     monitors: &[WaylandMonitor],
     bounds: Rect,
 ) -> Result<RgbaImage, DesktopError> {
     let hit = capture_targets(monitors, bounds)?;
     let mut canvas = blank_canvas(bounds)?;
-    let deadline = Instant::now() + KWIN_TIMEOUT;
-    let names: Vec<String> = hit.iter().map(|monitor| monitor.info.id.clone()).collect();
-    let captures = kwin_capture_screens(&names, deadline)?;
+    let captures = worker.capture(hit.iter().map(|monitor| monitor.info.id.clone()).collect())?;
     for monitor in hit {
-        let (_, captured) = captures
-            .iter()
-            .find(|(name, _)| name == &monitor.info.id)
-            .ok_or_else(|| {
-                DesktopError::Backend(format!(
-                    "KWin ScreenShot2 did not return screen {}",
-                    monitor.info.id
-                ))
-            })?;
+        let captured = captures.get(&monitor.info.id).ok_or_else(|| {
+            DesktopError::Backend(format!(
+                "KWin ScreenShot2 did not return screen {}",
+                monitor.info.id
+            ))
+        })?;
         if captured.image.dimensions() != (monitor.info.bounds.width, monitor.info.bounds.height) {
             return Err(DesktopError::Backend(format!(
                 "KWin ScreenShot2 screen {} returned {}x{}, expected {}x{}",
@@ -1261,8 +1314,8 @@ impl Plasma {
         if self.outputs != outputs {
             // ScreenShot2 reports the exact scale. Recalibrate only on a
             // topology change, never once per observation on a stable layout.
-            let monitors = match self.tool {
-                CaptureTool::KWin => init_kwin_monitors(&outputs)?,
+            let monitors = match &self.source {
+                OutputCapture::KWin(worker) => init_kwin_monitors(worker, &outputs)?,
                 _ => fallback_monitors_from_outputs(&outputs)?,
             };
             self.monitors = monitors;
@@ -1272,21 +1325,17 @@ impl Plasma {
     }
 
     fn capture(&mut self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        if self.tool == CaptureTool::Spectacle {
-            return capture_spectacle_region(&self.monitors, bounds);
-        }
-        if self.tool == CaptureTool::Grim {
-            return match capture_grim_region(&self.monitors, bounds) {
-                Ok(image) => Ok(image),
-                Err(error) => {
-                    self.outputs.clear();
-                    Err(error)
-                }
-            };
-        }
-        match capture_kwin_region(&self.monitors, bounds) {
+        let result = match &self.source {
+            OutputCapture::Spectacle => return capture_spectacle_region(&self.monitors, bounds),
+            OutputCapture::Grim => capture_grim_region(&self.monitors, bounds),
+            OutputCapture::KWin(worker) => capture_kwin_region(worker, &self.monitors, bounds),
+        };
+        match result {
             Ok(image) => Ok(image),
-            Err(primary) if kwin_error_is_unavailable(&primary) => {
+            Err(primary)
+                if matches!(self.source, OutputCapture::KWin(_))
+                    && kwin_error_is_unavailable(&primary) =>
+            {
                 let image = capture_spectacle_region(&self.monitors, bounds).map_err(|e| {
                     DesktopError::Unavailable(format!(
                         "{primary}; spectacle fallback also failed: {e}"
@@ -1295,7 +1344,7 @@ impl Plasma {
                 tracing::warn!(
                     "KWin ScreenShot2 capture failed ({primary}); falling back to spectacle"
                 );
-                self.tool = CaptureTool::Spectacle;
+                self.source = OutputCapture::Spectacle;
                 Ok(image)
             }
             Err(error) => {
@@ -1342,7 +1391,7 @@ impl WaylandDesktop {
                 watcher,
                 outputs,
                 monitors,
-                tool: CaptureTool::Grim,
+                source: OutputCapture::Grim,
             })));
         }
         Ok(CaptureSession::Single {
@@ -1363,14 +1412,16 @@ impl WaylandDesktop {
             }
             Err(error) => return Err(error),
         };
-        match init_kwin_monitors(&outputs) {
+        let worker = KWinWorker::start(zbus::connection::Builder::session())?;
+        match init_kwin_monitors(&worker, &outputs) {
             Ok(monitors) => Ok(CaptureSession::Plasma(Box::new(Plasma {
                 watcher,
                 outputs,
                 monitors,
-                tool: CaptureTool::KWin,
+                source: OutputCapture::KWin(worker),
             }))),
             Err(error) if kwin_error_is_unavailable(&error) => {
+                drop(worker);
                 Self::kwin_fallback(error, Some((watcher, outputs)))
             }
             Err(error) => Err(error),
@@ -1405,7 +1456,7 @@ impl WaylandDesktop {
                 watcher,
                 outputs,
                 monitors,
-                tool,
+                source: OutputCapture::Spectacle,
             })))
         } else {
             Ok(CaptureSession::Single {
@@ -1424,7 +1475,11 @@ impl Driver for WaylandDesktop {
     fn capture_backend(&self) -> Option<&'static str> {
         let tool = match &*self.capture.lock().unwrap() {
             CaptureSession::Single { tool, .. } => *tool,
-            CaptureSession::Plasma(session) => session.tool,
+            CaptureSession::Plasma(session) => match session.source {
+                OutputCapture::Grim => CaptureTool::Grim,
+                OutputCapture::KWin(_) => CaptureTool::KWin,
+                OutputCapture::Spectacle => CaptureTool::Spectacle,
+            },
             CaptureSession::Portal(_) => CaptureTool::Portal,
         };
         Some(tool.name())
@@ -1709,6 +1764,100 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn kwin_worker_reports_an_unavailable_bus_to_the_monitor_probe() {
+        let worker =
+            KWinWorker::start(zbus::connection::Builder::address("unix:path=/dev/null")).unwrap();
+        assert!(matches!(
+            worker.capture(vec!["DP-1".into()]),
+            Err(DesktopError::Unavailable(e)) if e.contains("cannot connect to the session bus")
+        ));
+    }
+
+    #[cfg(feature = "tray")] // zbus/service
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kwin_reuses_one_bus_connection_for_fresh_frames() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use zbus::connection::Builder;
+
+        struct Screenshot(Arc<Mutex<Vec<String>>>);
+
+        #[zbus::interface(name = "org.kde.KWin.ScreenShot2")]
+        impl Screenshot {
+            fn capture_screen(
+                &self,
+                screen: &str,
+                options: HashMap<String, OwnedVariant>,
+                fd: Fd<'_>,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+            ) -> HashMap<String, OwnedVariant> {
+                assert_eq!(screen, "DP-1");
+                assert!(bool::try_from(&options["native-resolution"]).unwrap());
+                assert!(!bool::try_from(&options["include-cursor"]).unwrap());
+                let mut senders = self.0.lock().unwrap();
+                senders.push(header.sender().unwrap().to_string());
+                let n = senders.len() as u8;
+                let mut socket = UnixStream::from(fd.as_fd().try_clone_to_owned().unwrap());
+                socket.write_all(&[n, 20, 30, 255].repeat(4)).unwrap();
+                kwin_results(&[
+                    ("format", Variant::from(17u32)),
+                    ("width", Variant::from(2u32)),
+                    ("height", Variant::from(2u32)),
+                    ("stride", Variant::from(8u32)),
+                    ("scale", Variant::from(if n == 4 { 1.5 } else { 2.0 })),
+                ])
+            }
+        }
+
+        let mut daemon = match tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            child => child.unwrap(),
+        };
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .await
+            .unwrap();
+        let senders = Arc::new(Mutex::new(Vec::new()));
+        let _service = Builder::address(address.trim())
+            .serve_at(KWIN_PATH, Screenshot(senders.clone()))
+            .name(KWIN_SERVICE)
+            .build()
+            .await
+            .unwrap();
+        let worker = KWinWorker::start(Builder::address(address.trim())).unwrap();
+        let output = LogicalOutput {
+            name: "DP-1".into(),
+            logical: Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            native: (2, 2),
+            scale: 2.0,
+        };
+        let monitors = init_kwin_monitors(&worker, &[output]).unwrap();
+        let bounds = monitors[0].info.bounds;
+        for n in 2..=3 {
+            let image = capture_kwin_region(&worker, &monitors, bounds).unwrap();
+            assert_eq!(image.get_pixel(0, 0).0, [n, 20, 30, 255]);
+        }
+        assert!(matches!(
+            capture_kwin_region(&worker, &monitors, bounds),
+            Err(DesktopError::Backend(e)) if e.contains("changed scale")
+        ));
+        drop(worker);
+        daemon.kill().await.unwrap();
+        let senders = senders.lock().unwrap();
+        assert_eq!(*senders, vec![senders[0].clone(); 4]);
     }
 
     #[test]

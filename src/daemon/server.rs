@@ -1,4 +1,4 @@
-use super::*;
+use super::{watch::Watcher, *};
 use crate::{
     config::{
         AppConfig, MemoryProfileId, MemoryStore, UplinkKind, default_config_dir,
@@ -9,17 +9,23 @@ use crate::{
         SessionResetOutcome, SessionResetReason, SessionState,
     },
     desktop::DesktopBackend,
-    host::{Host, HostError, LocalHost},
+    host::{Host, HostError, HostObservation, LocalHost, ObserveResult},
     models::{BrainPlan, Catalog, RoutePlan},
     overlay::{
         HudOptions, Overlay,
         companion::SkinCatalog,
         panel::{PanelAction, QuickPanel},
     },
+    recording::{RecordingController, RecordingError, RecordingErrorCode},
     telemetry::JsonlLedger,
 };
 use futures::StreamExt;
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -44,8 +50,13 @@ struct Resident {
     instance: InstanceMetadata,
     routes: BTreeMap<String, (UplinkKind, Arc<dyn UplinkAdaptor>)>,
     job: Mutex<Option<Job>>,
+    progress: std::sync::Mutex<VecDeque<jobs::JobProgress>>,
     desktop: Option<Arc<dyn DesktopBackend>>,
     tray: Arc<dyn crate::tray::TrayHost>,
+    recording: Option<RecordingController>,
+    watcher: Option<Arc<Watcher>>,
+    voice_device: Option<Arc<dyn crate::audio::AudioBackend>>,
+    panel: std::sync::Mutex<QuickPanel>,
 }
 
 struct GrantGuard {
@@ -107,6 +118,40 @@ impl From<Failure> for IpcResponse {
                 code: code.into(),
                 message: code.replace('_', " "),
             },
+        }
+    }
+}
+
+impl From<HostObservation> for IpcResponse {
+    fn from(obs: HostObservation) -> Self {
+        Self::Observation {
+            observation_id: obs.observation_id,
+            bounds: obs.bounds,
+            image: obs.image,
+            monitors: obs.monitors,
+            active_window: obs.active_window,
+            pointer: obs.pointer,
+        }
+    }
+}
+
+impl From<RecordingError> for IpcResponse {
+    fn from(error: RecordingError) -> Self {
+        use RecordingErrorCode::*;
+        let code = match error.code {
+            NoFfmpeg => "no_ffmpeg",
+            CleanUnsupported => "clean_unsupported",
+            DiskFull => "disk_full",
+            AlreadyActive => "already_active",
+            NotActive => "not_active",
+            Unavailable => "unavailable",
+            IoError => "io_error",
+            EncoderFailed => "encoder_failed",
+            PermissionDenied => "permission_denied",
+        };
+        Self::Error {
+            code: code.into(),
+            message: error.detail,
         }
     }
 }
@@ -201,10 +246,45 @@ impl DaemonServer {
             },
             routes,
             job: Mutex::new(None),
+            progress: Default::default(),
             desktop,
             tray: tray.unwrap_or_else(|| Arc::new(crate::tray::NoopTrayHost)),
+            recording: None,
+            watcher: None,
+            voice_device: None,
+            panel: Default::default(),
         })))
     }
+
+    /// Attach the local operator's recorder before cloning the server.
+    pub fn with_recording(mut self, controller: RecordingController) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("attach recording before sharing the server")
+            .recording = Some(controller);
+        self
+    }
+
+    pub fn with_watcher(mut self, watcher: Watcher) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("attach watcher before sharing the server")
+            .watcher = Some(Arc::new(watcher));
+        self
+    }
+
+    pub fn with_voice_device(mut self, audio: Arc<dyn crate::audio::AudioBackend>) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("attach voice device before sharing the server")
+            .voice_device = Some(audio);
+        self
+    }
+
+    fn watch_status(&self) -> WatchStatus {
+        self.0
+            .watcher
+            .as_deref()
+            .map_or_else(Default::default, Watcher::status)
+    }
+
     pub fn instance(&self) -> &InstanceMetadata {
         &self.0.instance
     }
@@ -238,23 +318,31 @@ impl DaemonServer {
         let mut tray_avail = self.0.tray.availability();
         let mut watch_tray = true;
         let mut events = self.0.overlay.events();
+        let mut recording = self
+            .0
+            .recording
+            .as_ref()
+            .map(RecordingController::subscribe);
         tokio::spawn(async move {
             let Ok(mut changes) = server.control().events().await else {
                 server.0.cancel.cancel();
+                server.shutdown().await;
                 return;
             };
             server
                 .0
                 .overlay
                 .set_tray_availability(*tray_avail.borrow_and_update());
+            let mut watched = server.0.watcher.as_deref().map(Watcher::subscribe);
+            let worker = server.0.watcher.clone().map(|watcher| {
+                let cancel = server.cancellation_token();
+                tokio::spawn(async move { watcher.run(cancel).await })
+            });
             server.refresh_panel().await;
             loop {
                 tokio::select! {
                     biased;
-                    _ = server.0.cancel.cancelled() => {
-                        if let Err(e) = server.stop().await { tracing::error!(?e, "Host shutdown failed"); }
-                        break;
-                    }
+                    _ = server.0.cancel.cancelled() => break,
                     Some(action) = actions.next() => {
                         let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel);
                         let target = server.clone();
@@ -279,6 +367,13 @@ impl DaemonServer {
                         Err(_) => watch_tray = false,
                     },
                     Some(Ok(event)) = events.next() => server.permission_event(event).await,
+                    Ok(()) = async { recording.as_mut().unwrap().changed().await }, if recording.is_some() => {
+                        // Elapsed time changes every second. Reuse the trace and skin list.
+                        server.publish_panel(None);
+                    }
+                    Ok(()) = async { watched.as_mut().unwrap().changed().await }, if watched.is_some() => {
+                        server.publish_panel(None);
+                    }
                     change = changes.recv() => match change {
                         Ok(crate::control::SessionEvent::State(state)) => {
                             if matches!(state, SessionState::Paused | SessionState::Terminated)
@@ -292,10 +387,37 @@ impl DaemonServer {
                     }
                 }
             }
+            server.shutdown().await;
+            if let Some(worker) = worker
+                && let Err(e) = worker.await
+            {
+                tracing::warn!(%e, "Watcher stopped unexpectedly");
+            }
         })
     }
 
+    async fn shutdown(&self) {
+        // Revoke authority and release synthetic inputs before waiting for the encoder.
+        if let Err(e) = self.stop().await {
+            tracing::error!(?e, "Host shutdown failed");
+        }
+        if let Some(recording) = &self.0.recording {
+            recording.shutdown().await;
+        }
+    }
+
+    async fn sync_recording_settings(&self) {
+        let Some(recording) = &self.0.recording else {
+            return;
+        };
+        let path = self.0.config.clone();
+        if let Ok(Ok(app)) = tokio::task::spawn_blocking(move || AppConfig::from_file(path)).await {
+            recording.update_settings(app.recording);
+        }
+    }
+
     async fn status(&self) -> Result<DaemonStatus, Failure> {
+        self.sync_recording_settings().await;
         // A job releases its grant before unlocking the job slot.
         let job = self.0.job.lock().await;
         let session = self.0.host.status().await?;
@@ -308,6 +430,17 @@ impl DaemonServer {
             active_jobs: usize::from(job.is_some()),
             permission_pending: job.as_ref().is_some_and(|j| j.pending.is_some()),
             instance: Some(self.instance().clone()),
+            recording: self
+                .0
+                .recording
+                .as_ref()
+                .map_or_else(Default::default, RecordingController::status),
+            watch: self.watch_status(),
+            voice_device: self
+                .0
+                .voice_device
+                .as_ref()
+                .map_or_else(Default::default, |a| a.voice_device_state()),
         })
     }
     async fn refresh_panel(&self) {
@@ -332,7 +465,7 @@ impl DaemonServer {
                 tracing::error!(%e, "Panel refresh aborted");
                 Default::default()
             });
-            let panel = QuickPanel {
+            self.publish_panel(Some(QuickPanel {
                 active_route: s.active_route,
                 active_jobs: s.active_jobs,
                 permission_pending: s.permission_pending,
@@ -340,12 +473,28 @@ impl DaemonServer {
                 available_skins,
                 last_trace,
                 settings: s.settings,
-            };
-            if let Err(e) = self.0.tray.update(panel.clone()) {
-                tracing::warn!(%e, "Tray update failed");
-            }
-            self.0.overlay.set_quick_panel(panel);
+                recording: s.recording,
+                watch: s.watch,
+                uplink_progress: None,
+            }));
         }
+    }
+
+    fn publish_panel(&self, refreshed: Option<QuickPanel>) {
+        let mut panel = self.0.panel.lock().unwrap();
+        if let Some(refreshed) = refreshed {
+            *panel = refreshed;
+        }
+        // A full refresh may have waited for disk I/O while live data changed.
+        panel.uplink_progress = self.latest_progress();
+        panel.watch = self.watch_status();
+        if let Some(recording) = &self.0.recording {
+            panel.recording = recording.status();
+        }
+        if let Err(e) = self.0.tray.update(panel.clone()) {
+            tracing::warn!(%e, "Tray update failed");
+        }
+        self.0.overlay.set_quick_panel(panel.clone());
     }
 
     async fn stop(&self) -> Result<(), Failure> {
@@ -403,26 +552,37 @@ impl DaemonServer {
         use IpcRequest::*;
         let control = self.control();
         match request {
-            Status => return Ok(IpcResponse::Status(self.status().await?)),
+            Status | StatusCurrent => return Ok(IpcResponse::Status(self.status().await?)),
             Prompt { text } => return self.run_prompt(GrantOwner::Cli, text).await,
-            Observe(ref capture)
-            | ObserveRoi {
-                request: ref capture,
-                ..
+            Observe(request) => return Ok(self.0.host.observe(request, None).await?.into()),
+            ObserveRoi { request, roi } => {
+                return Ok(self.0.host.observe(request, Some(roi)).await?.into());
+            }
+            ObserveSince {
+                request,
+                roi,
+                since,
             } => {
-                let roi = match request {
-                    ObserveRoi { roi, .. } => Some(roi),
-                    _ => None,
-                };
-                let obs = self.0.host.observe(capture.clone(), roi).await?;
-                return Ok(IpcResponse::Observation {
-                    observation_id: obs.observation_id,
-                    bounds: obs.bounds,
-                    image: obs.image,
-                    monitors: obs.monitors,
-                    active_window: obs.active_window,
-                    pointer: obs.pointer,
-                });
+                return Ok(
+                    match self.0.host.observe_since(request, roi, since).await? {
+                        ObserveResult::Full(obs) => obs.into(),
+                        ObserveResult::Unchanged {
+                            observation_id,
+                            bounds,
+                            monitors,
+                            active_window,
+                            pointer,
+                            digest,
+                        } => IpcResponse::ObservationUnchanged {
+                            observation_id,
+                            bounds,
+                            monitors,
+                            active_window,
+                            pointer,
+                            digest,
+                        },
+                    },
+                );
             }
             Submit {
                 envelope,
@@ -488,7 +648,31 @@ impl DaemonServer {
             }
             UplinkList => return Ok(IpcResponse::Uplinks(self.uplink_list().await)),
             UplinkPrompt { name, text } => return self.start_job(name, text).await,
+            UplinkSteer { job_ref, text } => return self.steer(job_ref, text).await,
+            UplinkProgress {
+                job_ref,
+                after_seq,
+                limit,
+            } => return self.progress(job_ref, after_seq, limit),
             UplinkCancel { job_ref } => self.cancel_active(Some(job_ref)).await?,
+            RecordStart | RecordStop | RecordStatus => {
+                if matches!(request, RecordStart | RecordStatus) {
+                    self.sync_recording_settings().await;
+                }
+                let recording = self
+                    .0
+                    .recording
+                    .as_ref()
+                    .ok_or(Failure::Invalid("unavailable"))?;
+                let status = match request {
+                    RecordStart => recording.start().await,
+                    RecordStop => recording.stop().await,
+                    _ => Ok(recording.status()),
+                };
+                return Ok(status
+                    .map(IpcResponse::Recording)
+                    .unwrap_or_else(Into::into));
+            }
         }
         self.refresh_panel().await;
         Ok(IpcResponse::Accepted)
@@ -516,12 +700,15 @@ impl DaemonServer {
         })
         .await
         .map_err(|_| Failure::Invalid("memory_unavailable"))??;
-        if reload && self.control().reload_memory().await.is_err() {
-            return Err(Failure::Invalid(if explicit_reload {
-                "memory_reload_failed"
-            } else {
-                "memory_saved_reload_failed"
-            }));
+        if reload {
+            if self.control().reload_memory().await.is_err() {
+                return Err(Failure::Invalid(if explicit_reload {
+                    "memory_reload_failed"
+                } else {
+                    "memory_saved_reload_failed"
+                }));
+            }
+            self.refresh_panel().await;
         }
         Ok(IpcResponse::Memory {
             profile: snapshot.profile,
@@ -582,6 +769,8 @@ impl DaemonServer {
                     .await
                     .unwrap_or_else(Into::into);
             }
+            StartRecording => return self.request(IpcRequest::RecordStart).await,
+            StopRecording => return self.request(IpcRequest::RecordStop).await,
         }
         self.update_settings(patch, true, false)
             .await

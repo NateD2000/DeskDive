@@ -90,6 +90,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
+    pub recording: RecordingSettings,
+    #[serde(default)]
+    pub watch: WatchConfig,
+    #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
 }
 
@@ -102,6 +106,8 @@ impl Default for AppConfig {
             control: ControlSettings::default(),
             ui: UiSettings::default(),
             memory: MemoryConfig::default(),
+            recording: RecordingSettings::default(),
+            watch: WatchConfig::default(),
             uplinks: BTreeMap::new(),
         }
     }
@@ -132,6 +138,8 @@ pub struct ProviderConfig {
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +189,7 @@ impl Default for RoleRoutes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
     pub execution_mode: ExecutionMode,
@@ -197,6 +205,8 @@ pub struct ControlSettings {
     pub verify_roi: Option<Rect>,
     pub action_block_enabled: bool,
     pub x11_repeat_key_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_eot: Option<SpeechEotConfig>,
 }
 
 impl Default for ControlSettings {
@@ -215,6 +225,43 @@ impl Default for ControlSettings {
             verify_roi: None,
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
+            speech_eot: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeechEotConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WatchConfig {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub allow_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: 2_000,
+            allow_remote: false,
+            max_calls: None,
+            condition: None,
         }
     }
 }
@@ -250,6 +297,33 @@ pub struct UiSettings {
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
     pub onboarding_completed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingSettings {
+    pub output_dir: Option<String>,
+    pub include_hud: bool,
+    pub max_disk_mb: Option<u64>,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            output_dir: None,
+            include_hud: true,
+            max_disk_mb: None,
+        }
+    }
+}
+
+impl RecordingSettings {
+    pub fn resolved_dir(&self) -> Option<PathBuf> {
+        self.output_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| default_config_dir().map(|dir| dir.join("recordings")))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +534,8 @@ impl ProviderConfig {
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
             reasoning_effort: self.reasoning_effort.clone(),
+            timeout_secs: self.timeout_secs,
+            vision_max_edge: self.vision_max_edge,
         }
     }
 
@@ -496,8 +572,11 @@ impl ProviderConfig {
         if self.kind.trim().is_empty()
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
             || self.vision_max_edge == Some(0)
+            || self.timeout_secs == Some(0)
         {
-            return Err(invalid("Invalid provider kind, model or vision size"));
+            return Err(invalid(
+                "Invalid provider kind, model, timeout or vision size",
+            ));
         }
         if let Some(protocol) = self.protocol.as_deref()
             && (protocol.trim().is_empty()
@@ -557,9 +636,18 @@ pub struct ResolvedRole {
 pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
     !doc.contains_key("profiles")
         && !doc.contains_key("verify_roi")
-        && (["version", "providers", "control", "ui", "memory", "uplinks"]
-            .iter()
-            .any(|key| doc.contains_key(key))
+        && ([
+            "version",
+            "providers",
+            "control",
+            "ui",
+            "memory",
+            "recording",
+            "watch",
+            "uplinks",
+        ]
+        .iter()
+        .any(|key| doc.contains_key(key))
             || doc
                 .get("routing")
                 .and_then(toml_edit::Item::as_table_like)
@@ -623,6 +711,56 @@ impl AppConfig {
             || self.control.min_speech_ms == 0
         {
             return Err(invalid("Invalid wake words or speech timing"));
+        }
+        if self.recording.max_disk_mb == Some(0)
+            || self.recording.output_dir.as_deref().is_some_and(|dir| {
+                dir.trim().is_empty() || dir.contains(['\0', '\r', '\n']) || looks_secret(dir)
+            })
+        {
+            return Err(invalid("Invalid recording settings"));
+        }
+        if let Some(eot) = &self.control.speech_eot {
+            if eot.timeout_ms == Some(0)
+                || eot
+                    .threshold
+                    .is_some_and(|t| !t.is_finite() || !(0.0..=1.0).contains(&t))
+            {
+                return Err(invalid("Invalid speech EOT settings"));
+            }
+            if let Some(endpoint) = eot.endpoint.as_deref() {
+                let url = url::Url::parse(endpoint)
+                    .map_err(|_| invalid("Invalid speech EOT endpoint"))?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(invalid("Invalid speech EOT endpoint"));
+                }
+                // Match the controlled recognizer's loopback-only wake policy.
+                let loopback = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain("localhost")) => true,
+                    _ => false,
+                };
+                if self.control.wake_enabled && !loopback {
+                    return Err(invalid("Wake-enabled speech EOT endpoint must be loopback"));
+                }
+            } else if eot.enabled {
+                return Err(invalid("Speech EOT requires an endpoint"));
+            }
+        }
+        if self.watch.interval_ms == 0
+            || self.watch.max_calls == Some(0)
+            || self
+                .watch
+                .condition
+                .as_deref()
+                .is_some_and(|c| c.trim().is_empty() || c.contains('\0') || looks_secret(c))
+        {
+            return Err(invalid("Invalid watch settings"));
         }
         for (name, uplink) in &self.uplinks {
             if name.trim().is_empty()
@@ -711,9 +849,9 @@ impl AppConfig {
             return Ok(None);
         };
         let (credential, source) = store.resolve(&provider)?;
-        let timeout = self
-            .control
-            .model_timeout_secs
+        let timeout = provider
+            .timeout_secs
+            .or(self.control.model_timeout_secs)
             .map(Duration::from_secs)
             .unwrap_or_else(|| ControlConfig::default().model_timeout);
         Ok(Some(ResolvedRole {
@@ -730,13 +868,15 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 7)?;
+        let mut state = serializer.serialize_struct("AppConfig", 9)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
         state.serialize_field("control", &self.control)?;
         state.serialize_field("ui", &self.ui)?;
         state.serialize_field("memory", &self.memory)?;
+        state.serialize_field("recording", &self.recording)?;
+        state.serialize_field("watch", &self.watch)?;
         state.serialize_field("uplinks", &self.uplinks)?;
         state.end()
     }

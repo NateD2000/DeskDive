@@ -175,6 +175,11 @@ impl Chrome {
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
+        // A hidden tray-only surface or a tucked helmet cannot convey REC.
+        // Remember the configured style for the instant recording ends.
+        if self.model.recording.is_active() {
+            return HudStyle::Pill;
+        }
         self.tray.resolved_style(style, self.panel.last_visible)
     }
 
@@ -204,6 +209,10 @@ impl Chrome {
         layout: &mut PillLayout,
     ) {
         self.remember_style(options.style);
+        layout.update_recording(&self.model.recording);
+        if layout.recording.is_some() {
+            layout.reserve_recording(state);
+        }
         self.compact = self.uses_companion(state, presentation, live, options);
         self.visible = self.compact && self.resolved_style(options.style) == HudStyle::Companion;
         self.invalidate();

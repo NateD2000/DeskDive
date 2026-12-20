@@ -1,4 +1,4 @@
-use super::{acp, local_stream};
+use super::{SteerDelivery, acp, local_stream};
 use crate::{
     config::{AppConfig, UplinkConfig, UplinkKind},
     control::CommandOutcome,
@@ -91,7 +91,7 @@ pub trait UplinkAdaptor: Send + Sync {
     fn capabilities(&self) -> UplinkCapabilities;
     fn prompt(&self, text: String) -> BoxFuture<'_, io::Result<PromptReceipt>>;
     fn next_event(&self) -> BoxFuture<'_, io::Result<Option<UplinkEvent>>>;
-    fn steer(&self, job_ref: JobRef, text: String) -> BoxFuture<'_, io::Result<()>>;
+    fn steer(&self, job_ref: JobRef, text: String) -> BoxFuture<'_, io::Result<SteerDelivery>>;
     fn cancel_job(&self, job_ref: JobRef) -> BoxFuture<'_, io::Result<()>>;
     fn decide_permission(
         &self,
@@ -171,13 +171,13 @@ pub fn from_config(config: &UplinkConfig) -> io::Result<Arc<dyn UplinkAdaptor>> 
     }))
 }
 
-enum Action {
-    Steer(String),
-    Cancel,
-    Decide(String, AgentPermissionDecision),
-}
+type Reply<T> = oneshot::Sender<io::Result<T>>;
 
-type Control = (Action, oneshot::Sender<io::Result<()>>);
+enum Control {
+    Steer(String, Reply<SteerDelivery>),
+    Cancel(Reply<()>),
+    Decide(String, AgentPermissionDecision, Reply<()>),
+}
 
 struct ProcessAdaptor {
     config: UplinkConfig,
@@ -187,23 +187,25 @@ struct ProcessAdaptor {
 }
 
 impl ProcessAdaptor {
-    fn control(&self, job: JobRef, action: Action) -> BoxFuture<'_, io::Result<()>> {
-        Box::pin(async move {
-            let sender = self
-                .active
-                .lock()
-                .await
-                .as_ref()
-                .filter(|(id, _)| *id == job)
-                .map(|(_, tx)| tx.clone())
-                .ok_or(io::ErrorKind::NotFound)?;
-            let (tx, rx) = oneshot::channel();
-            sender
-                .send((action, tx))
-                .await
-                .map_err(|_| io::ErrorKind::NotFound)?;
-            rx.await.map_err(|_| io::ErrorKind::NotFound)?
-        })
+    async fn control<T>(
+        &self,
+        job: JobRef,
+        command: impl FnOnce(Reply<T>) -> Control,
+    ) -> io::Result<T> {
+        let sender = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(id, _)| *id == job)
+            .map(|(_, tx)| tx.clone())
+            .ok_or(io::ErrorKind::NotFound)?;
+        let (tx, rx) = oneshot::channel();
+        sender
+            .send(command(tx))
+            .await
+            .map_err(|_| io::ErrorKind::NotFound)?;
+        rx.await.map_err(|_| io::ErrorKind::NotFound)?
     }
 }
 
@@ -253,12 +255,12 @@ impl UplinkAdaptor for ProcessAdaptor {
         Box::pin(async move { Ok(self.receiver.lock().await.recv().await) })
     }
 
-    fn steer(&self, job: JobRef, text: String) -> BoxFuture<'_, io::Result<()>> {
-        self.control(job, Action::Steer(text))
+    fn steer(&self, job: JobRef, text: String) -> BoxFuture<'_, io::Result<SteerDelivery>> {
+        Box::pin(self.control(job, |reply| Control::Steer(text, reply)))
     }
 
     fn cancel_job(&self, job: JobRef) -> BoxFuture<'_, io::Result<()>> {
-        self.control(job, Action::Cancel)
+        Box::pin(self.control(job, Control::Cancel))
     }
 
     fn decide_permission(
@@ -267,7 +269,7 @@ impl UplinkAdaptor for ProcessAdaptor {
         request: String,
         decision: AgentPermissionDecision,
     ) -> BoxFuture<'_, io::Result<()>> {
-        self.control(job, Action::Decide(request, decision))
+        Box::pin(self.control(job, |reply| Control::Decide(request, decision, reply)))
     }
 }
 
@@ -296,14 +298,30 @@ pub(super) fn invalid() -> io::Error {
 }
 
 impl Session<'_> {
-    pub fn progress(&self, value: &Value) {
-        if let Some(text) = value.as_str()
-            && self.events.capacity() > 2
-        {
-            let _ = self.events.try_send(UplinkEvent::Progress {
-                job_ref: self.job,
-                message: text.into(),
-            });
+    pub async fn progress(&mut self, value: &Value) -> io::Result<()> {
+        let Some(text) = value.as_str() else {
+            return Ok(());
+        };
+        let message: String = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(256)
+            .collect();
+        if message.trim().is_empty() {
+            return Ok(());
+        }
+        // Backpressure must not lose the newest chunk or strand a cancellation.
+        // Keep space for a permission and a terminal event, even during a burst.
+        let events = self.events;
+        loop {
+            tokio::select! {
+                permits = events.reserve_many(3) => {
+                    let mut permits = permits.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    permits.next().unwrap().send(UplinkEvent::Progress { job_ref: self.job, message });
+                    return Ok(());
+                }
+                command = self.controls.recv() => self.handle(command).await?,
+            }
         }
     }
 
@@ -314,9 +332,12 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub async fn steer(&mut self, text: String) -> io::Result<()> {
+    pub async fn steer(&mut self, text: String) -> io::Result<SteerDelivery> {
         match &self.steering {
-            Steering::Queued => self.queue.push_back(text),
+            Steering::Queued => {
+                self.queue.push_back(text);
+                return Ok(SteerDelivery::Queued);
+            }
             Steering::Local => {
                 self.send(json!({"type":"steer","job_ref":self.job,"text":text}))
                     .await?
@@ -324,6 +345,56 @@ impl Session<'_> {
             Steering::Codex { thread, turn } => {
                 self.next_id += 1;
                 self.send(json!({"id":self.next_id,"method":"turn/steer","params":{"threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]}})).await?;
+            }
+        }
+        Ok(SteerDelivery::Forwarded)
+    }
+
+    async fn handle(&mut self, command: Option<Control>) -> io::Result<()> {
+        match command.ok_or(io::ErrorKind::BrokenPipe)? {
+            Control::Steer(text, reply) => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                if self.queue.len() >= 16 {
+                    let _ = reply.send(Err(io::ErrorKind::WouldBlock.into()));
+                } else {
+                    match self.steer(text).await {
+                        Ok(delivery) => {
+                            let _ = reply.send(Ok(delivery));
+                        }
+                        Err(error) => {
+                            // A timed-out write may be partial. Never reuse this stream.
+                            let _ = reply.send(Err(error.kind().into()));
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            Control::Cancel(reply) => {
+                self.cancelled = true;
+                let _ = reply.send(Ok(()));
+                if let Some(frame) = self.cancel.take() {
+                    self.send(frame).await?;
+                }
+                if let Some((_, id)) = self.pending.take() {
+                    self.send(acp::response(id, AgentPermissionDecision::Cancelled))
+                        .await?;
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Control::Decide(request, decision, reply) => {
+                if !self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(offer, _)| offer.accepts(self.job, &request, &decision))
+                {
+                    let _ = reply.send(Err(io::ErrorKind::InvalidInput.into()));
+                    return Ok(());
+                }
+                let (_, id) = self.pending.take().unwrap();
+                self.send(acp::response(id, decision)).await?;
+                let _ = reply.send(Ok(()));
             }
         }
         Ok(())
@@ -348,39 +419,7 @@ impl Session<'_> {
                 }
                 command = self.controls.recv() => command,
             };
-            let (action, reply) = command.ok_or(io::ErrorKind::BrokenPipe)?;
-            match action {
-                Action::Steer(text) if self.queue.len() < 16 => self.steer(text).await?,
-                Action::Steer(_) => {
-                    let _ = reply.send(Err(io::ErrorKind::WouldBlock.into()));
-                    continue;
-                }
-                Action::Cancel => {
-                    self.cancelled = true;
-                    let _ = reply.send(Ok(()));
-                    if let Some(frame) = self.cancel.take() {
-                        self.send(frame).await?;
-                    }
-                    if let Some((_, id)) = self.pending.take() {
-                        self.send(acp::response(id, AgentPermissionDecision::Cancelled))
-                            .await?;
-                    }
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                Action::Decide(request, decision) => {
-                    if !self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|(offer, _)| offer.accepts(self.job, &request, &decision))
-                    {
-                        let _ = reply.send(Err(io::ErrorKind::InvalidInput.into()));
-                        continue;
-                    }
-                    let (_, id) = self.pending.take().unwrap();
-                    self.send(acp::response(id, decision)).await?;
-                }
-            }
-            let _ = reply.send(Ok(()));
+            self.handle(command).await?;
         }
     }
 }

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     DaemonServer, DaemonStatus, GrantOwner, InstanceMetadata, JobRef, PromptReceipt,
-    RuntimeSettings, RuntimeSettingsPatch, UplinkInfo,
+    RuntimeSettings, RuntimeSettingsPatch, SteerReceipt, UplinkInfo, UplinkProgressPage,
 };
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
@@ -38,6 +38,7 @@ pub struct IpcWireRequest {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
     Status,
+    StatusCurrent,
     Prompt {
         text: String,
     },
@@ -45,6 +46,13 @@ pub enum IpcRequest {
     ObserveRoi {
         request: CaptureRequest,
         roi: Rect,
+    },
+    ObserveSince {
+        request: CaptureRequest,
+        #[serde(default)]
+        roi: Option<Rect>,
+        #[serde(default)]
+        since: Option<crate::host::ObserveToken>,
     },
     Submit {
         envelope: Envelope,
@@ -84,11 +92,25 @@ pub enum IpcRequest {
     UplinkCancel {
         job_ref: JobRef,
     },
+    UplinkSteer {
+        job_ref: JobRef,
+        text: String,
+    },
+    UplinkProgress {
+        job_ref: JobRef,
+        after_seq: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    RecordStart,
+    RecordStop,
+    RecordStatus,
     Shutdown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Status(DaemonStatus),
     Accepted,
@@ -114,6 +136,17 @@ pub enum IpcResponse {
         #[serde(default)]
         pointer: Option<PointerState>,
     },
+    ObservationUnchanged {
+        observation_id: u64,
+        bounds: Rect,
+        #[serde(default)]
+        monitors: Vec<MonitorInfo>,
+        #[serde(default)]
+        active_window: Option<WindowInfo>,
+        #[serde(default)]
+        pointer: Option<PointerState>,
+        digest: u128,
+    },
     Settings(RuntimeSettings),
     Reset(SessionResetOutcome),
     Memory {
@@ -123,6 +156,9 @@ pub enum IpcResponse {
     },
     Uplinks(Vec<UplinkInfo>),
     Prompted(PromptReceipt),
+    Steered(SteerReceipt),
+    UplinkProgress(UplinkProgressPage),
+    Recording(crate::recording::RecordingStatus),
     Error {
         code: String,
         message: String,
@@ -131,6 +167,10 @@ pub enum IpcResponse {
 
 pub trait DaemonIpc: Send + Sync {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>>;
+
+    fn status(&self) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        self.request(IpcRequest::StatusCurrent)
+    }
 }
 
 pub fn default_ipc_endpoint() -> PathBuf {
@@ -175,19 +215,37 @@ impl LocalIpcClient {
     pub fn endpoint(&self) -> &std::path::Path {
         &self.endpoint
     }
+
+    async fn exchange(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+        let mut stream = transport::connect(&self.endpoint).await?;
+        let wire = IpcWireRequest {
+            protocol_version: crate::host::IPC_PROTOCOL_VERSION,
+            request,
+        };
+        send(&mut stream, &wire, MAX_REQUEST).await?;
+        receive(&mut stream, MAX_RESPONSE).await
+    }
 }
 
 impl DaemonIpc for LocalIpcClient {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
             tokio::time::timeout(self.timeout, async {
-                let mut stream = transport::connect(&self.endpoint).await?;
-                let wire = IpcWireRequest {
-                    protocol_version: crate::host::IPC_PROTOCOL_VERSION,
-                    request,
-                };
-                send(&mut stream, &wire, MAX_REQUEST).await?;
-                receive(&mut stream, MAX_RESPONSE).await
+                if !matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent) {
+                    return self.exchange(request).await;
+                }
+                // Older v2 daemons close the stream on an unknown request variant.
+                match self.exchange(IpcRequest::StatusCurrent).await {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                        ) => {}
+                    Ok(IpcResponse::Error { code, .. })
+                        if matches!(code.as_str(), "unknown_variant" | "invalid_data") => {}
+                    reply => return reply,
+                }
+                self.exchange(IpcRequest::Status).await
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))?
@@ -309,8 +367,16 @@ async fn serve(
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
     };
+    // The original v2 Status predates Russian locale support.
+    let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
-    let response = server.request(request).await;
+    let mut response = server.request(request).await;
+    if legacy_status_client
+        && let IpcResponse::Status(status) = &mut response
+        && status.settings.locale == crate::i18n::Locale::Ru
+    {
+        status.settings.locale = crate::i18n::Locale::En;
+    }
     let result = send(&mut stream, &response, MAX_RESPONSE).await;
     if shutdown && response == IpcResponse::Accepted {
         server.cancellation_token().cancel();

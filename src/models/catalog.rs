@@ -354,6 +354,9 @@ pub struct ResolvedRoute {
     pub capabilities: Capabilities,
     pub credential: CredentialRef,
     pub tariff: Option<Tariff>,
+    pub role: CapabilityRole,
+    pub timeout_secs: u64,
+    pub vision_max_edge: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +373,7 @@ pub enum BrainPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DecisionPlan {
     Disabled,
     Local,
@@ -725,6 +729,8 @@ impl Catalog {
         let credential = resolve_credential(provider, engine, protocol, &endpoint)?;
         let capabilities = capabilities_for(engine, protocol);
         let tariff = resolve_tariff(engine, model.as_deref(), disclosure);
+        let timeout_secs = provider.timeout_secs.unwrap_or(60);
+        let vision_max_edge = provider.vision_max_edge;
         Ok(ResolvedRoute {
             provider_name: name.to_owned(),
             engine,
@@ -735,6 +741,9 @@ impl Catalog {
             capabilities,
             credential,
             tariff,
+            role,
+            timeout_secs,
+            vision_max_edge,
         })
     }
 }
@@ -831,7 +840,7 @@ pub(crate) fn resolve_endpoint(
         .ok_or_else(|| ModelError::Config("A model endpoint is required".into()))
 }
 
-pub(super) fn is_local_host(url: &Url) -> bool {
+pub(crate) fn is_local_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => {
             host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".local")
@@ -1101,6 +1110,9 @@ impl RoutePlan {
                 }
                 provider.model = Some(model.clone());
             }
+            if provider.timeout_secs.is_none() {
+                provider.timeout_secs = app.control.model_timeout_secs;
+            }
             catalog.resolve_provider(name, &provider, role)
         };
         let is_builtin_kind = |name: &str, expected: &str| {
@@ -1209,10 +1221,34 @@ impl RoutePlan {
     }
 }
 
-#[derive(Debug, Default)]
+/// Settled per-operation usage event emitted from `SessionMeter::settle`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageEvent {
+    pub role: CapabilityRole,
+    pub provider: String,
+    pub model: Option<String>,
+    pub usage: Usage,
+    /// `Some(0)` for verified free local engines, `None` for unpriced remote routes.
+    pub cost_micro_usd: Option<u64>,
+}
+
+pub type UsageSink = Arc<dyn Fn(UsageEvent) + Send + Sync>;
+
+#[derive(Default)]
 struct MeterState {
     known_micro_usd: u64,
     has_unknown: bool,
+    sink: Option<UsageSink>,
+}
+
+impl std::fmt::Debug for MeterState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeterState")
+            .field("known_micro_usd", &self.known_micro_usd)
+            .field("has_unknown", &self.has_unknown)
+            .field("has_sink", &self.sink.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1232,6 +1268,15 @@ impl SessionMeter {
             limit_micro_usd,
             state: Arc::new(Mutex::new(MeterState::default())),
         }
+    }
+
+    pub fn with_usage_sink(self, sink: UsageSink) -> Self {
+        self.set_usage_sink(sink);
+        self
+    }
+
+    pub fn set_usage_sink(&self, sink: UsageSink) {
+        self.state.lock().unwrap().sink = Some(sink);
     }
 
     pub fn limit(&self) -> Option<u64> {
@@ -1260,18 +1305,31 @@ impl SessionMeter {
     }
 
     pub fn settle(&self, route: &ResolvedRoute, usage: &Usage) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
-        match route.tariff {
-            Some(tariff) => {
-                let cost = tariff.quote_micro_usd(usage);
-                state.known_micro_usd = state.known_micro_usd.saturating_add(cost);
-                Some(cost)
-            }
-            None => {
-                state.has_unknown = true;
-                None
-            }
+        let (cost, sink) = {
+            let mut state = self.state.lock().unwrap();
+            let cost = match route.tariff {
+                Some(tariff) => {
+                    let cost = tariff.quote_micro_usd(usage);
+                    state.known_micro_usd = state.known_micro_usd.saturating_add(cost);
+                    Some(cost)
+                }
+                None => {
+                    state.has_unknown = true;
+                    None
+                }
+            };
+            (cost, state.sink.clone())
+        };
+        if let Some(sink) = sink {
+            sink(UsageEvent {
+                role: route.role,
+                provider: route.provider_name.clone(),
+                model: route.model.clone(),
+                usage: *usage,
+                cost_micro_usd: cost,
+            });
         }
+        cost
     }
 
     pub fn record_micro_usd(&self, micro_usd: u64) {

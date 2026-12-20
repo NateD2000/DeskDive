@@ -31,6 +31,7 @@ pub(super) use animation::Cues;
 use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
+const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -448,8 +449,14 @@ impl Overlay for NativeOverlay {
             if !trail.has_samples() {
                 return;
             }
+        } else if matches!(&cue.kind, HudCueKind::Partial(text) if text.trim().is_empty()) {
+            // A retraction has no later sample to repair a missed update. Keep
+            // it ordered by the same generation and sequence as the transcript.
+            self.shared.feedback.lock().unwrap().push(cue);
         } else if let Ok(mut inbox) = self.shared.feedback.try_lock() {
             inbox.push(cue);
+        } else {
+            return;
         }
         self.wake();
     }
@@ -514,6 +521,7 @@ struct Hud<S> {
     shared: Shared,
     context: HudContext,
     animation: Animation,
+    expanding_since: Option<Instant>,
     replay: Option<VisualReplay>,
     fading: bool,
     canvas: Option<Canvas>,
@@ -587,6 +595,7 @@ impl<S: Surfaces> Hud<S> {
             shared,
             context: HudContext::default(),
             animation: Animation::default(),
+            expanding_since: None,
             replay: None,
             fading: false,
             canvas: None,
@@ -631,6 +640,9 @@ impl<S: Surfaces> Hud<S> {
                 .reset(running.then_some(context.generation_id));
         }
         let exclusive = !matches!(context.presentation, HudPresentation::None);
+        if exclusive {
+            self.animation.partial.clear();
+        }
         if exclusive
             || !matches!(
                 scene.pill,
@@ -673,14 +685,7 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::TogglePanel => {
                 if self.scene.is_none() {
-                    let scene = Scene {
-                        revision: 0,
-                        bounds: self.windows.workspace()?,
-                        shapes: vec![],
-                        pill: PillState::Ready,
-                    };
-                    self.live = true;
-                    self.present(scene, true)?;
+                    self.present_ready()?;
                 }
                 let can_open = self
                     .scene
@@ -725,9 +730,23 @@ impl<S: Surfaces> Hud<S> {
                 if self.chrome.model == *v {
                     return Ok(());
                 }
+                let rec_changed = self.chrome.model.recording != v.recording;
+                let rec_active_changed =
+                    self.chrome.model.recording.is_active() != v.recording.is_active();
+                if mute_changed {
+                    self.accept_pending(self.context.generation_id);
+                    self.animation.partial.clear();
+                }
                 self.chrome.model = *v;
                 self.chrome.invalidate();
-                if self.chrome.open || (mute_changed && !self.chrome.compact) {
+                if rec_active_changed {
+                    // present() already paints and acknowledges this layout in one frame.
+                    return self.relayout();
+                }
+                if rec_changed && let Some(layout) = &mut self.layout {
+                    layout.update_recording(&self.chrome.model.recording);
+                }
+                if self.chrome.open || mute_changed || rec_changed {
                     self.redraw_chrome()?;
                 }
                 Ok(())
@@ -938,7 +957,9 @@ impl<S: Surfaces> Hud<S> {
                 self.prior_stops.push(PriorStop {
                     local,
                     screen,
-                    expires: if Some((local, screen)) == next.stop {
+                    // A growing Pill changes local coordinates only. Fresh
+                    // presses on its body must not hit an old local Stop.
+                    expires: if next.stop.is_some_and(|(_, target)| target == screen) {
                         now
                     } else {
                         until
@@ -974,12 +995,19 @@ impl<S: Surfaces> Hud<S> {
         let now = Instant::now();
         let full = self.deferred;
         let retired = self.retire_cues();
+        let changed = self.live && !self.retired && self.accept_pending(self.context.generation_id);
         self.pending_remap |= !self.mapped;
         let due = self.chrome.motion.next.is_some_and(|at| now >= at);
-        if full || self.animation.active() || self.replay.is_some() || self.fading || retired || due
+        if full
+            || changed
+            || self.animation.active()
+            || self.replay.is_some()
+            || self.fading
+            || retired
+            || due
         {
             self.deferred = true;
-            self.paint(now, full || retired || due, full)?;
+            self.paint(now, full || changed || retired || due, full)?;
         }
         self.deferred = false;
         self.set_mapped(true)?;
@@ -992,11 +1020,31 @@ impl<S: Surfaces> Hud<S> {
             return false;
         };
         let mut repaint = false;
-        for cue in pending {
-            repaint |= matches!(
-                cue.kind,
-                HudCueKind::Partial(_) | HudCueKind::Phase(_) | HudCueKind::ActionFinished
-            );
+        for mut cue in pending {
+            repaint |= match &mut cue.kind {
+                HudCueKind::Partial(text) => {
+                    if scene.pill != PillState::Listening
+                        || self.chrome.model.settings.muted
+                        || self.context.presentation != HudPresentation::None
+                    {
+                        continue;
+                    }
+                    if text.contains(char::is_control) || text.trim() != text {
+                        *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    }
+                    if *text == self.animation.partial {
+                        continue;
+                    }
+                    if self.animation.partial.is_empty() && !self.chrome.compact {
+                        let now = Instant::now();
+                        self.expanding_since = Some(now);
+                        self.next_frame = now + FRAME;
+                    }
+                    true
+                }
+                HudCueKind::Phase(_) | HudCueKind::ActionFinished => true,
+                _ => false,
+            };
             self.animation.accept(
                 &scene.pill,
                 cue,
@@ -1056,12 +1104,6 @@ impl<S: Surfaces> Hud<S> {
     fn present(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
         let mut layout = self.layout(&scene)?;
-        if self.canvas_presentation == self.context.presentation
-            && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
-            && let Some(card) = &mut layout.card
-        {
-            card.scroll = previous.scroll.min(card.overflow);
-        }
         self.chrome.configure(
             &scene.pill,
             &self.context.presentation,
@@ -1069,6 +1111,12 @@ impl<S: Surfaces> Hud<S> {
             &self.options,
             &mut layout,
         );
+        if self.canvas_presentation == self.context.presentation
+            && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
+            && let Some(card) = &mut layout.card
+        {
+            card.scroll = previous.scroll.min(card.overflow);
+        }
         let transient = self.windows.supports_transient_canvas();
 
         let full = self.canvas.is_none()
@@ -1171,8 +1219,25 @@ impl<S: Surfaces> Hud<S> {
             )?);
         }
         let layout = self.layout.as_mut().unwrap();
+        if self.animation.partial.is_empty() || compact {
+            self.expanding_since = None;
+        }
         if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
+            if *state == PillState::Listening && layout.card.is_none() {
+                let fraction = if self.animation.partial.is_empty() {
+                    0.
+                } else if let Some(start) = self.expanding_since {
+                    let t = now.saturating_duration_since(start).as_secs_f32()
+                        / SPEECH_EXPANSION.as_secs_f32();
+                    1. - (1. - t.min(1.)).powi(2)
+                } else {
+                    1.
+                };
+                if !layout.speech_width(fraction) {
+                    self.expanding_since = None;
+                }
+            }
             self.chrome.ensure_panel_view(
                 layout,
                 &self.options,
@@ -1586,9 +1651,22 @@ impl<S: Surfaces> Hud<S> {
         self.refresh(now, state, countdown, repaint)
     }
 
+    fn present_ready(&mut self) -> ResultOf<()> {
+        let scene = Scene {
+            revision: 0,
+            bounds: self.windows.workspace()?,
+            shapes: vec![],
+            pill: PillState::Ready,
+        };
+        self.live = true;
+        self.present(scene, true)
+    }
+
     fn relayout(&mut self) -> ResultOf<()> {
         if let Some(scene) = self.scene.clone() {
             self.present(scene, false)?;
+        } else if self.chrome.model.recording.is_active() {
+            self.present_ready()?;
         }
         Ok(())
     }
@@ -1647,7 +1725,7 @@ impl<S: Surfaces> Hud<S> {
                 && self.context.presentation == HudPresentation::None
                 && self.transient
                 && (self.fading || self.shared.trail.lock().unwrap().has_samples());
-            if self.replay.is_some() || continuous {
+            if self.replay.is_some() || continuous || self.expanding_since.is_some() {
                 until(self.next_frame);
             }
             if let Some(at) = self.animation.deadline(self.next_frame, partial) {
@@ -1668,9 +1746,11 @@ impl<S: Surfaces> Hud<S> {
         let live = self.live && !self.retired;
         let pending = live && self.shared.feedback.lock().unwrap().has_pending();
         let trail = live && self.shared.trail.lock().unwrap().has_samples();
-        let tick = (now >= self.next_frame
-            && (self.replay.is_some()
-                || (live && (self.animation.active() || self.fading || trail))))
+        let expanding = self.expanding_since.is_some() && now >= self.next_frame;
+        let tick = expanding
+            || (now >= self.next_frame
+                && (self.replay.is_some()
+                    || (live && (self.animation.active() || self.fading || trail))))
             || self
                 .animation
                 .deadline(self.next_frame, partial)
@@ -1686,7 +1766,7 @@ impl<S: Surfaces> Hud<S> {
             {
                 self.chrome.motion.request_frame(now);
             }
-            repaint |= changed && !self.chrome.compact;
+            repaint |= expanding || (changed && !self.chrome.compact);
         }
         if self.chrome.compact {
             if let Ok(Some(p)) = self.windows.pointer_position() {

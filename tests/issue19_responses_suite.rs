@@ -75,6 +75,8 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     }
 }
 

@@ -25,6 +25,22 @@ fn helmet() -> [u8; 36 * 36 * 4] {
     helmet_at(36).try_into().unwrap()
 }
 
+const START_RECORDING: isize = 4;
+const STOP_RECORDING: isize = 5;
+
+pub(crate) fn recording_entry(
+    panel: &crate::overlay::panel::QuickPanel,
+) -> Option<(isize, &'static str)> {
+    use crate::overlay::PanelAction;
+    let (label, action) = panel.recording_action()?;
+    let tag = match action {
+        PanelAction::StartRecording => START_RECORDING,
+        PanelAction::StopRecording => STOP_RECORDING,
+        _ => return None,
+    };
+    Some((tag, label))
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn start() -> std::sync::Arc<dyn super::TrayHost> {
     native::start()
@@ -62,7 +78,7 @@ mod tests {
 mod native {
     use crate::{
         desktop::macos::objc::{Id, NO, ObjcBool, YES, class, msg, rgba_bitmap, sel_registerName},
-        i18n::{I18nCatalog, Locale, MsgKey},
+        i18n::{I18nCatalog, MsgKey},
         overlay::{
             NativeOverlay,
             panel::{PanelAction, QuickPanel},
@@ -142,7 +158,6 @@ mod native {
         }
         fn update(&self, panel: QuickPanel) -> std::io::Result<()> {
             let id = self.id;
-            let locale = panel.settings.locale;
             let replay = match panel.replay_action() {
                 Some(PanelAction::ReplayHistory {
                     session_id,
@@ -150,12 +165,11 @@ mod native {
                 }) => Some((session_id, timestamp_ms)),
                 _ => None,
             };
-            let tip = panel.tray_tooltip();
             NativeOverlay::dispatch_appkit(move || {
                 ITEMS.with_borrow(|items| {
                     if let Some(item) = items.get(&id) {
                         *item.replay.borrow_mut() = replay;
-                        item.menu(locale, replay.is_some(), &tip);
+                        item.menu(&panel, replay.is_some());
                     }
                 })
             });
@@ -219,6 +233,8 @@ mod native {
                 }
                 1 => PanelAction::OpenConsole,
                 2 => PanelAction::Quit,
+                super::START_RECORDING => PanelAction::StartRecording,
+                super::STOP_RECORDING => PanelAction::StopRecording,
                 3 => {
                     let (session_id, timestamp_ms) = (*item.replay.borrow())?;
                     PanelAction::ReplayHistory {
@@ -324,17 +340,13 @@ mod native {
                 msg!(button, c"setTarget:", (), Id => item.target);
                 msg!(button, c"setAction:", (), Id => sel_registerName(c"performAction:".as_ptr()));
                 msg!(button, c"sendActionOn:", isize, usize => (1usize << 2) | (1usize << 3));
-                item.menu(
-                    Locale::default(),
-                    false,
-                    &QuickPanel::default().tray_tooltip(),
-                );
+                item.menu(&QuickPanel::default(), false);
                 Some(item)
             }
         }
 
-        fn menu(&self, locale: Locale, has_replay: bool, tip: &str) {
-            let catalog = I18nCatalog::new(locale);
+        fn menu(&self, panel: &QuickPanel, has_replay: bool) {
+            let catalog = I18nCatalog::new(panel.settings.locale);
             unsafe {
                 let menu = msg!(class(c"NSMenu"), c"new", Id);
                 if menu.is_null() {
@@ -349,6 +361,9 @@ mod native {
                 ];
                 if has_replay {
                     entries.insert(2, (3, catalog.text(MsgKey::BtnReplay)));
+                }
+                if let Some(recording) = super::recording_entry(panel) {
+                    entries.insert(entries.len() - 1, recording);
                 }
                 for (tag, label) in entries {
                     let Ok(title) = CString::new(label) else {
@@ -369,7 +384,7 @@ mod native {
                 if !previous.is_null() {
                     msg!(previous, c"release", ());
                 }
-                if let Ok(text) = CString::new(tip) {
+                if let Ok(text) = CString::new(panel.tray_tooltip()) {
                     let button = msg!(self.status, c"button", Id);
                     let tooltip = msg!(class(c"NSString"),c"stringWithUTF8String:",Id,*const c_char=>text.as_ptr());
                     msg!(button,c"setToolTip:",(),Id=>tooltip);

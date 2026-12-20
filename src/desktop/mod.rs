@@ -116,6 +116,15 @@ pub(crate) const BROWSER_SHORTCUTS: (&str, [&str; 2], [&str; 2]) = if cfg!(targe
 pub trait DesktopBackend: Send + Sync {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
+    /// Capture a HUD-excluded frame without mutating the 16-slot observation pool
+    /// or incrementing the foreground observation sequence.
+    fn observe_passive(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.observe(request)
+    }
+
     /// Resolve points against the named observation. Reject stale geometry and
     /// release held inputs on cancellation or failure.
     fn apply(

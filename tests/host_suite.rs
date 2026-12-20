@@ -548,3 +548,245 @@ async fn a_generic_acknowledgement_cannot_be_reported_as_execution() {
     assert!(matches!(result, Err(HostError::ProtocolMismatch(_))));
     f.close().await;
 }
+
+#[tokio::test]
+async fn differential_observation_compares_raw_pixels_focus_and_viewport_before_encoding() {
+    use deskdive::host::ObserveResult;
+    for remote in [false, true] {
+        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let ObserveResult::Full(mut full) = f
+            .host
+            .observe_since(Default::default(), None, None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(image::load_from_memory(&full.image).unwrap().width(), 64);
+        let token = full.take_observe_token().unwrap();
+        assert_eq!(
+            token.raw_digest,
+            xxhash_rust::xxh3::xxh3_128(&[0; 64 * 48 * 4])
+        );
+        let same = f
+            .host
+            .observe_since(Default::default(), None, Some(token.clone()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(same, ObserveResult::Unchanged { observation_id: 2, digest, .. } if digest == token.raw_digest)
+        );
+        for mismatch in 0..5 {
+            let mut other = token.clone();
+            match mismatch {
+                0 => other.topology_hash ^= 1,
+                1 => other.max_size = Some((64, 48)),
+                2 => other.roi = Some(full.bounds),
+                3 => other.monitor_id = Some("left".into()),
+                _ => other.bounds.x += 1,
+            }
+            assert!(matches!(
+                f.host
+                    .observe_since(Default::default(), None, Some(other))
+                    .await
+                    .unwrap(),
+                ObserveResult::Full(_)
+            ));
+        }
+        f.io.window.store(7, Ordering::Relaxed);
+        assert!(matches!(
+            f.host
+                .observe_since(Default::default(), None, Some(token.clone()))
+                .await
+                .unwrap(),
+            ObserveResult::Full(_)
+        ));
+        f.io.window.store(0, Ordering::Relaxed);
+        f.io.pixel.store(1, Ordering::Relaxed);
+        let ObserveResult::Full(mut changed) = f
+            .host
+            .observe_since(Default::default(), None, Some(token.clone()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(
+            changed.take_observe_token().unwrap().raw_digest,
+            token.raw_digest
+        );
+        assert_eq!(
+            changed.image, full.image,
+            "JPEG quantization hid the one-level pixel change"
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn only_unsupported_observe_since_falls_back_to_legacy_capture() {
+    use deskdive::host::ObserveResult;
+    use std::sync::Mutex;
+    struct Legacy(&'static str, Mutex<Vec<IpcRequest>>);
+    impl DaemonIpc for Legacy {
+        fn request(
+            &self,
+            req: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                self.1.lock().unwrap().push(req.clone());
+                match req {
+                    IpcRequest::ObserveSince { .. } if self.0 == "timeout" => {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    }
+                    IpcRequest::ObserveSince { .. } => Ok(IpcResponse::Error {
+                        code: self.0.into(),
+                        message: String::new(),
+                    }),
+                    IpcRequest::Observe(_) | IpcRequest::ObserveRoi { .. } => {
+                        let mut image = Vec::new();
+                        image::codecs::jpeg::JpegEncoder::new(&mut image)
+                            .encode_image(&image::RgbaImage::new(50, 50))
+                            .unwrap();
+                        Ok(IpcResponse::Observation {
+                            observation_id: 4,
+                            bounds: Rect {
+                                x: 0,
+                                y: 0,
+                                width: 50,
+                                height: 50,
+                            },
+                            image,
+                            monitors: vec![],
+                            active_window: None,
+                            pointer: None,
+                        })
+                    }
+                    _ => panic!(),
+                }
+            })
+        }
+    }
+    for code in [
+        "unavailable",
+        "protocol_mismatch",
+        "invalid_request",
+        "timeout",
+    ] {
+        for roi in [
+            None,
+            Some(Rect {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20,
+            }),
+        ] {
+            let ipc = Arc::new(Legacy(code, Mutex::default()));
+            let result = IpcHost::new(ipc.clone())
+                .observe_since(Default::default(), roi, None)
+                .await;
+            let calls = ipc.1.lock().unwrap();
+            if matches!(code, "invalid_request" | "timeout") {
+                assert!(result.is_err());
+                assert_eq!(calls.len(), 1);
+            } else {
+                let ObserveResult::Full(full) = result.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(
+                    image::load_from_memory(&full.image).unwrap().width(),
+                    if roi.is_some() { 20 } else { 50 }
+                );
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls[1],
+                    match roi {
+                        None => IpcRequest::Observe(Default::default()),
+                        Some(roi) => IpcRequest::ObserveRoi {
+                            request: Default::default(),
+                            roi
+                        },
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_change() {
+    use deskdive::{
+        desktop::{CaptureRequest, FakeDesktop, InputKind, MonitorInfo},
+        host::ObserveResult,
+    };
+    let bounds = Rect {
+        x: -80,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let monitor = MonitorInfo {
+        id: "left".into(),
+        bounds,
+        scale_factor: 1.0,
+        primary: true,
+        work_area: None,
+    };
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor.clone()]).unwrap());
+    let io = Arc::new(support::Recorder::default());
+    let host = LocalHost::new(io.start_with(desktop.clone(), io.io.clone()).await)
+        .with_monitor(Some("left".into()));
+    let roi = Some(Rect {
+        x: -40,
+        y: 0,
+        width: 40,
+        height: 20,
+    });
+    let capture = |token| {
+        host.observe_since(
+            CaptureRequest {
+                monitor_id: None,
+                max_size: Some((20, 20)),
+            },
+            roi,
+            token,
+        )
+    };
+    let ObserveResult::Full(mut image) = capture(None).await.unwrap() else {
+        panic!()
+    };
+    let token = image.take_observe_token().unwrap();
+    assert_eq!(token.monitor_id.as_deref(), Some("left"));
+    assert_eq!(token.roi, roi);
+    assert_eq!(token.max_size, Some((20, 20)));
+    assert_eq!(image.bounds, bounds);
+    let jpeg = image::load_from_memory(&image.image).unwrap().to_rgb8();
+    assert_eq!(jpeg.dimensions(), (20, 10));
+    let mut frame = image::RgbaImage::new(80, 40);
+    frame.put_pixel(0, 0, image::Rgba([255; 4]));
+    desktop.set_frame(frame).unwrap();
+    assert!(matches!(
+        capture(Some(token.clone())).await.unwrap(),
+        ObserveResult::Unchanged { .. }
+    ));
+    desktop.inject_physical(InputKind::Motion { dx: 10., dy: 10. });
+    let ObserveResult::Full(mut moved) = capture(Some(token)).await.unwrap() else {
+        panic!()
+    };
+    let token = moved.take_observe_token().unwrap();
+    desktop
+        .set_monitors(vec![MonitorInfo {
+            scale_factor: 2.,
+            ..monitor
+        }])
+        .unwrap();
+    let ObserveResult::Full(mut scaled) = capture(Some(token.clone())).await.unwrap() else {
+        panic!()
+    };
+    let updated = scaled.take_observe_token().unwrap();
+    assert_eq!(updated.raw_digest, token.raw_digest);
+    assert_ne!(updated.topology_hash, token.topology_hash);
+    assert_eq!(host.jpeg_encodes(), 3);
+    host.stop().await.unwrap();
+}

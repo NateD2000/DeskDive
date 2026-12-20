@@ -542,6 +542,14 @@ impl Surfaces for Windows {
             s.panel_region = u.panel_input;
             s.face = Some(u.face);
         });
+        super::hud_snapshot::update(
+            u.workspace,
+            self.excluded,
+            (u.pill_dirty || pill_changed).then_some((u.pill_bounds, u.pill)),
+            u.panel.map(|(img, b)| (b, img)),
+            u.panel.is_none(),
+            u.canvas.map(|img| (u.workspace, img)),
+        );
         Ok(())
     }
 
@@ -578,6 +586,14 @@ impl Surfaces for Windows {
         if self.visible == visible {
             return Ok(());
         }
+        // Restoring after an observation can show the unexcluded HUD without a repaint.
+        if visible
+            && !self.excluded
+            && let Some(workspace) = self.canvas.bounds
+            && super::hud_snapshot::overlay_excluded().is_none()
+        {
+            super::hud_snapshot::update(workspace, self.excluded, None, None, false, None);
+        }
         let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         unsafe {
             ShowWindow(self.canvas.hwnd, command);
@@ -587,6 +603,9 @@ impl Surfaces for Windows {
             }
         }
         self.visible = visible;
+        if !visible {
+            super::hud_snapshot::clear();
+        }
         if !visible && !self.excluded {
             // Without native exclusion, wait for the compositor before the
             // caller acquires the desktop DC for capture.
@@ -650,6 +669,7 @@ impl Surfaces for Windows {
 
 impl Drop for Windows {
     fn drop(&mut self) {
+        super::hud_snapshot::clear();
         *self.wake.lock().unwrap() = 0;
         let _ = self.set_editing(false);
         PENDING.with_borrow_mut(|s| *s = Pending::default());

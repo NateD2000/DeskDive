@@ -75,7 +75,13 @@ impl Live {
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
         };
-        Ok(Self::with_wire(transport, wire, motor, false))
+        Ok(Self::with_wire(
+            transport,
+            wire,
+            motor,
+            false,
+            profile.vision_max_edge,
+        ))
     }
 }
 

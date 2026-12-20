@@ -559,6 +559,8 @@ fn env_lookup_permissions_is_v1_decide_and_gemini_probe_url() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
     };
     assert!(gemini.probe_url().unwrap().path().ends_with(
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

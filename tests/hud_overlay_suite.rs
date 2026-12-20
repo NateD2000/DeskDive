@@ -7,6 +7,10 @@ mod xvfb;
 use std::{sync::Arc, time::Duration};
 
 use deskdive::{control::*, desktop::*, models::*, overlay::*};
+use deskdive::{
+    i18n::Locale,
+    recording::{RecordingErrorCode, RecordingState, RecordingStatus},
+};
 use futures::future::BoxFuture;
 use support::{Harness, Recorder, envelope, query_click as click};
 
@@ -446,31 +450,180 @@ async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace
 }
 
 #[cfg(target_os = "linux")]
+fn isolated_x11(test: &str) -> bool {
+    const CHILD: &str = "DESKDIVE_XVFB_FEEDBACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_display_lock, mut xvfb) = xvfb::command("152").unwrap();
+        let result = xvfb
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .status();
+        if matches!(&result,Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping native feedback test because xvfb-run is unavailable.");
+            return false;
+        }
+        assert!(result.unwrap().success());
+        return false;
+    }
+    true
+}
+
+// Read the mapped surface on a private X server, without a fresh present()
+// that could mask a missed Command::Panel or feedback redraw.
+#[cfg(target_os = "linux")]
+fn closed_pill() -> impl Fn() -> Vec<u8> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{ConnectionExt, ImageFormat},
+    };
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let window = conn
+        .query_tree(root)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .children
+        .into_iter()
+        .find(|&id| conn.get_geometry(id).unwrap().reply().unwrap().height == 44)
+        .unwrap();
+    move || {
+        let bounds = conn.get_geometry(window).unwrap().reply().unwrap();
+        conn.get_image(
+            ImageFormat::Z_PIXMAP,
+            window,
+            0,
+            0,
+            bounds.width,
+            bounds.height,
+            u32::MAX,
+        )
+        .unwrap()
+        .reply()
+        .unwrap()
+        .data
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_panel_updates_redraw_the_closed_pill_and_restore_tray_only() {
+    use deskdive::{config::HudStyle, tray::TrayAvailability};
+    if !isolated_x11("native_panel_updates_redraw_the_closed_pill_and_restore_tray_only") {
+        return;
+    }
+    let overlay = NativeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        style: HudStyle::TrayOnly,
+        ..Default::default()
+    })
+    .unwrap();
+    // The first recording snapshot may precede the first session scene.
+    overlay.set_tray_availability(TrayAvailability::Available);
+    overlay.set_quick_panel(recording_panel(RecordingState::Recording, 0));
+    overlay.clear_trusted(0).await.unwrap();
+    let pixels = closed_pill();
+    let first = pixels();
+    overlay.set_quick_panel(panel::QuickPanel::default());
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixels().len(), 4);
+    overlay.set_hud_style(HudStyle::Pill);
+    overlay
+        .present_hud(companion_scene(PillState::Ready), HudContext::default())
+        .await
+        .unwrap();
+    let idle = pixels();
+    overlay.set_quick_panel(recording_panel(RecordingState::Recording, 0));
+    overlay.clear_trusted(0).await.unwrap();
+    let rec = pixels();
+    assert!(idle != rec);
+    assert!(first == rec);
+    overlay.set_quick_panel(recording_panel(RecordingState::Recording, 779));
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(rec != pixels());
+    overlay.set_quick_panel(panel::QuickPanel::default());
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(idle == pixels());
+    overlay.set_hud_style(HudStyle::TrayOnly);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixels().len(), 4);
+    overlay.set_quick_panel(recording_panel(RecordingState::Recording, 0));
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(rec == pixels());
+    overlay.set_quick_panel(panel::QuickPanel::default());
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixels().len(), 4);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
+    if !isolated_x11("native_speech_preview_expands_once_and_clears_without_a_new_scene") {
+        return;
+    }
+    let overlay = NativeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    })
+    .unwrap();
+    overlay
+        .present_hud(companion_scene(PillState::Listening), HudContext::default())
+        .await
+        .unwrap();
+    let pixels = closed_pill();
+    let quiet = pixels();
+    let partial = |seq, text: &str| {
+        overlay.feedback(HudCue {
+            generation_id: 0,
+            seq,
+            at: tokio::time::Instant::now(),
+            kind: HudCueKind::Partial(text.into()),
+        })
+    };
+    partial(1, "open\nthe inbox");
+    until(|| pixels().len() == 448 * 44 * 4).await;
+    overlay.clear_trusted(0).await.unwrap();
+    let expanded = pixels();
+    partial(2, "open the inbox");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(expanded == pixels());
+    partial(3, "open the calendar");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(expanded != pixels());
+    let mut panel = panel::QuickPanel::default();
+    panel.settings.muted = true;
+    overlay.set_quick_panel(panel);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixels().len(), quiet.len());
+    partial(4, "muted");
+    overlay.set_quick_panel(panel::QuickPanel::default());
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet == pixels());
+    partial(5, "latest");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet != pixels());
+    overlay.invalidate_feedback(0);
+    partial(6, "retired");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet == pixels());
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_feedback_contention_does_not_starve_presentations() {
     use std::sync::{
         Barrier,
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    const CHILD: &str = "DESKDIVE_XVFB_FEEDBACK_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let (_display_lock, mut xvfb) = xvfb::command("152").unwrap();
-        let result = xvfb
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native_feedback_contention_does_not_starve_presentations",
-            ])
-            .env(CHILD, "1")
-            .status();
-        if matches!(&result,Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
-            eprintln!("Skipping native feedback test because xvfb-run is unavailable.");
-            return;
-        }
-        assert!(result.unwrap().success());
+    if !isolated_x11("native_feedback_contention_does_not_starve_presentations") {
         return;
     }
-    let overlay = NativeOverlay::new().unwrap();
+    let overlay = NativeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    })
+    .unwrap();
     let frame = |pill| Scene {
         revision: 4,
         bounds: Rect {
@@ -491,6 +644,8 @@ async fn native_feedback_contention_does_not_starve_presentations() {
         .await
         .unwrap();
     let overlay = Arc::new(overlay);
+    let pixels = closed_pill();
+    let quiet = pixels();
     let start = Arc::new(Barrier::new(5));
     let done = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicU64::new(0));
@@ -516,6 +671,19 @@ async fn native_feedback_contention_does_not_starve_presentations() {
         }));
     }
     start.wait();
+    until(|| pixels().len() == 448 * 44 * 4).await;
+    overlay.clear_trusted(0).await.unwrap();
+    let speaking = pixels();
+    // Later writes from the producers have stale sequence numbers. A clear
+    // lost to contention would leave the center mic stroke vermilion.
+    overlay.feedback(HudCue {
+        generation_id: 1,
+        seq: u64::MAX,
+        at: tokio::time::Instant::now(),
+        kind: HudCueKind::Partial(String::new()),
+    });
+    overlay.clear_trusted(0).await.unwrap();
+    let cleared = pixels();
     let before = count.load(Ordering::Relaxed);
     let ack = tokio::time::timeout(
         Duration::from_secs(2),
@@ -529,6 +697,9 @@ async fn native_feedback_contention_does_not_starve_presentations() {
     }
     ack.expect("presentation starved by active feedback producers")
         .unwrap();
+    assert!(speaking != quiet);
+    assert_eq!(speaking.len(), 448 * 44 * 4);
+    assert!(cleared == quiet);
     assert!(
         during > before,
         "no feedback produced during the acknowledgement"
@@ -1080,6 +1251,294 @@ fn gesture(overlay: &FakeOverlay, target: panel::PanelTarget) {
         .find(|(_, t)| *t == target)
         .unwrap_or_else(|| panic!("missing {target:?}: {targets:?}"));
     overlay.click_panel(r.x + r.width as i32 / 2, r.y + r.height as i32 / 2);
+}
+
+fn recording_panel(state: RecordingState, seconds: u64) -> panel::QuickPanel {
+    panel::QuickPanel {
+        recording: RecordingStatus {
+            state,
+            elapsed_secs: Some(seconds),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn ink(p: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
+    let c = p.pixel(x, y).unwrap();
+    [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+#[tokio::test(start_paused = true)]
+async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour() {
+    let hud = FakeOverlay::new();
+    let scene = companion_scene(PillState::Ready);
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let render = || hud.render().unwrap().unwrap();
+    let off = render();
+    assert_eq!(
+        off.layout.bounds,
+        PillLayout::new(&scene, scene.bounds).bounds
+    );
+    hud.set_quick_panel(recording_panel(RecordingState::Recording, 0));
+    let start = render();
+    assert!(!hud.panel_open());
+    assert_eq!(ink(&start.pill, 21, 31), [217, 78, 40, 255]);
+    assert!(start.canvas.data() == off.canvas.data());
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(render().pill.data() == start.pill.data());
+    for seconds in [779, 3600, 36_000] {
+        hud.set_quick_panel(recording_panel(RecordingState::Recording, seconds));
+        let tick = render();
+        assert_eq!(start.layout.bounds, tick.layout.bounds);
+        assert_eq!(
+            off.layout.bounds.x + off.layout.stop.unwrap().x,
+            tick.layout.bounds.x + tick.layout.stop.unwrap().x
+        );
+        assert!(tick.pill.data() != start.pill.data());
+        let edit = off.layout.editor.unwrap();
+        for y in 0..tick.pill.height() {
+            for x in edit.x as u32..tick.pill.width() {
+                assert_eq!(ink(&tick.pill, x, y), ink(&off.pill, x, y));
+            }
+        }
+    }
+    hud.set_quick_panel(recording_panel(RecordingState::ProtectedPaused, 779));
+    let paused = render();
+    assert_eq!(paused.layout.bounds, start.layout.bounds);
+    assert!(
+        paused
+            .pill
+            .pixels()
+            .iter()
+            .any(|p| [p.red(), p.green(), p.blue()] == [255, 211, 148])
+    );
+    hud.set_quick_panel(recording_panel(RecordingState::Idle, 779));
+    assert!(render().pill.data() == off.pill.data());
+}
+
+#[tokio::test]
+async fn watcher_changes_only_the_passive_header_and_keeps_every_popover_hit() {
+    use deskdive::daemon::WatchState;
+    let scene = companion_scene(PillState::Listening);
+    let host = scene.bounds;
+    let mut fonts = cosmic_text::FontSystem::new();
+    let hud = FakeOverlay::new();
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    for locale in Locale::ALL {
+        let mut model = panel::QuickPanel {
+            active_route: Some("Studio / long route ".repeat(5)),
+            ..Default::default()
+        };
+        let anchor = PillLayout::new(&scene, host).bounds;
+        let mut render = |model: &panel::QuickPanel| {
+            panel::render(model, locale, anchor, host, 1., &mut fonts).unwrap()
+        };
+        let idle = render(&model);
+        for state in [
+            WatchState::Watching,
+            WatchState::Matched,
+            WatchState::LocalOnly,
+            WatchState::Unavailable,
+        ] {
+            model.watch.state = state;
+            hud.set_quick_panel(model.clone());
+            assert!(!hud.panel_open());
+            let view = render(&model);
+            assert_eq!(view.bounds, idle.bounds);
+            assert!(view.targets().eq(idle.targets()));
+            let header = view.bounds.width as usize * 64 * 4;
+            let (before, rest) = idle.pixels.data().split_at(header);
+            let (after, body) = view.pixels.data().split_at(header);
+            assert!(before != after);
+            assert!(rest == body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_recording_has_no_extra_surface_or_popover_height() {
+    use deskdive::config::HudStyle;
+    let scene = companion_scene(PillState::Ready);
+    let hud = FakeOverlay::with_options(HudOptions {
+        style: HudStyle::Companion,
+        ..Default::default()
+    });
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let before = hud.render().unwrap().unwrap();
+    let mut idle = panel::QuickPanel::default();
+    idle.recording.last_file = Some("last.mp4".into());
+    hud.set_quick_panel(idle.clone());
+    let after = hud.render().unwrap().unwrap();
+    assert_eq!(before.layout.bounds, after.layout.bounds);
+    assert!(before.pill.data() == after.pill.data());
+    assert!(before.canvas.data() == after.canvas.data());
+    let anchor = PillLayout::new(&scene, scene.bounds).bounds;
+    let mut fonts = cosmic_text::FontSystem::new();
+    let view = panel::render(&idle, Locale::En, anchor, scene.bounds, 1., &mut fonts).unwrap();
+    assert_eq!((view.bounds.width, view.bounds.height), (336, 424));
+}
+
+#[tokio::test]
+async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
+    use deskdive::{config::HudStyle, tray::TrayAvailability};
+    let hud = FakeOverlay::with_options(HudOptions {
+        style: HudStyle::TrayOnly,
+        locale: Locale::Ru,
+        ..Default::default()
+    });
+    hud.set_tray_availability(TrayAvailability::Available);
+    hud.present_hud(companion_scene(PillState::Ready), HudContext::default())
+        .await
+        .unwrap();
+    let render = || hud.render().unwrap().unwrap();
+    assert_eq!(render().pill.width(), 1);
+    let mut panel = recording_panel(RecordingState::Recording, 84);
+    panel.settings.hud_style = HudStyle::TrayOnly;
+    hud.set_quick_panel(panel.clone());
+    let showing = render();
+    assert_eq!(showing.pill.height(), 44);
+    assert_eq!(ink(&showing.pill, 21, 31), [217, 78, 40, 255]);
+    assert!(showing.layout.stop.is_some());
+    hud.toggle_quick_panel();
+    hud.render().unwrap();
+    assert!(
+        hud.panel_targets().iter().any(
+            |(_, t)| *t == panel::PanelTarget::Action(PanelAction::SetHudStyle(HudStyle::Pill))
+        )
+    );
+    hud.toggle_quick_panel();
+    panel.recording = RecordingStatus::default();
+    hud.set_quick_panel(panel);
+    assert_eq!(render().pill.width(), 1);
+}
+
+#[tokio::test]
+async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recording() {
+    use deskdive::daemon::{AgentPermissionRequest, JobRef};
+    let title = "Ёжик, Йод, Щука, Ъъ, Ыы, ёйщ — сохранить документ";
+    let prompt = ReviewPrompt {
+        review_id: 8,
+        presentation_id: 9,
+        details: ReviewDetails::from_summary(title),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+    };
+    for (state, card) in [
+        (
+            PillState::Reviewing(prompt.clone()),
+            TrustedPresentation::DesktopReview {
+                prompt,
+                preview: None,
+            },
+        ),
+        (
+            PillState::Running,
+            TrustedPresentation::AgentPermission {
+                presentation_id: 10,
+                uplink_name: "Агент".into(),
+                request: AgentPermissionRequest {
+                    job_ref: JobRef(uuid::Uuid::new_v4()),
+                    request_id: "9".into(),
+                    title: title.into(),
+                    allow_once: Some("once".into()),
+                    reject_once: None,
+                },
+            },
+        ),
+    ] {
+        let hud = FakeOverlay::with_options(HudOptions {
+            scale: Some(2.),
+            locale: Locale::Ru,
+            ..Default::default()
+        });
+        hud.present_trusted(companion_scene(state), HudContext::default(), card.clone())
+            .await
+            .unwrap();
+        let baseline = hud.render().unwrap().unwrap();
+        hud.set_quick_panel(recording_panel(RecordingState::Recording, 3661));
+        hud.toggle_quick_panel();
+        let rec = hud.render().unwrap().unwrap();
+        assert!(!hud.panel_open());
+        assert_eq!(hud.active_trusted(), Some(card));
+        assert_eq!(baseline.layout.bounds, rec.layout.bounds);
+        assert_eq!(baseline.layout.stop, rec.layout.stop);
+        assert_eq!(baseline.layout.confirm, rec.layout.confirm);
+        assert_eq!(baseline.layout.cancel, rec.layout.cancel);
+        let red = [217, 78, 40, 255];
+        let stop = rec.layout.stop.unwrap();
+        let top = stop.y as u32 + stop.height;
+        let bottom = rec.layout.cancel.unwrap().y as u32;
+        let dot = (top..bottom).any(|y| {
+            (24..rec.pill.width() - 24)
+                .any(|x| ink(&rec.pill, x, y) == red && ink(&baseline.pill, x, y) != red)
+        });
+        assert!(dot);
+        assert!(baseline.canvas.data() == rec.canvas.data());
+    }
+}
+
+#[tokio::test]
+async fn recording_row_dispatches_one_explicit_action_and_wraps_localized_errors() {
+    use futures::{FutureExt, StreamExt};
+    use panel::PanelTarget::{Action, Language};
+    let hud = FakeOverlay::with_options(HudOptions {
+        locale: Locale::Ru,
+        ..Default::default()
+    });
+    let scene = companion_scene(PillState::Ready);
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let mut actions = hud.panel_actions();
+    for (state, expected) in [
+        (RecordingState::Idle, PanelAction::StartRecording),
+        (RecordingState::Failed, PanelAction::StartRecording),
+        (RecordingState::Recording, PanelAction::StopRecording),
+        (RecordingState::ProtectedPaused, PanelAction::StopRecording),
+    ] {
+        hud.set_quick_panel(recording_panel(state, 84));
+        hud.toggle_quick_panel();
+        hud.render().unwrap();
+        gesture(&hud, Action(expected.clone()));
+        assert_eq!(actions.next().now_or_never(), Some(Some(expected)));
+        assert!(!hud.panel_open());
+    }
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut panel = recording_panel(RecordingState::Idle, 0);
+    let anchor = PillLayout::new(&scene, scene.bounds).bounds;
+    let mut render = |p: &panel::QuickPanel| {
+        panel::render(p, Locale::Ru, anchor, scene.bounds, 1., &mut fonts).unwrap()
+    };
+    let view = render(&panel);
+    let row = view
+        .targets()
+        .find(|(_, t)| **t == Action(PanelAction::StartRecording))
+        .unwrap()
+        .0;
+    assert_eq!(row.height, 36);
+    let language_y = |v: &panel::PanelView| v.targets().find(|(_, t)| **t == Language).unwrap().0.y;
+    assert_eq!(language_y(&view), row.y + 36 + 4);
+    panel.recording.state = RecordingState::Unavailable;
+    let unavailable = render(&panel);
+    assert_eq!(unavailable.hit_test(row.x + 5, row.y + 5), None);
+    assert!(!unavailable.targets().any(|(_, t)| matches!(
+        t,
+        Action(PanelAction::StartRecording | PanelAction::StopRecording)
+    )));
+    panel.recording.error_code = Some(RecordingErrorCode::NoFfmpeg);
+    let error = render(&panel);
+    assert!(language_y(&error) > language_y(&unavailable));
+    assert!(error.bounds.height > unavailable.bounds.height);
+    panel.recording.error_detail = Some("private".into());
+    assert!(error.pixels.data() == render(&panel).pixels.data());
+    panel.recording.error_code = Some(RecordingErrorCode::CleanUnsupported);
+    assert!(error.pixels.data() != render(&panel).pixels.data());
 }
 
 #[tokio::test]

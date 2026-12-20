@@ -3,14 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DeskDive | ~14–18 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案</title>
-  <meta name="description" content="DeskDive 是 ~14–18 MB 单文件原生 Rust 开源桌面操控工具，OpenAI Skydive 的跨平台替代方案。支持接入 DeepSeek、Gemini 4 Live、Ollama、本地 Whisper 与兼容接口，带毫秒级接管与本地 Confirm 确认闸门。">
+  <title>DeskDive | ~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案</title>
+  <meta name="description" content="DeskDive 是 ~10–14 MB 单文件原生 Rust 开源桌面操控工具，OpenAI Skydive 的跨平台替代方案。支持接入 DeepSeek、Gemini 4 Live、Ollama、本地 Whisper 与兼容接口，带毫秒级接管与本地 Confirm 确认闸门。">
   <link rel="canonical" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/">
   <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../styles.css">
 
-  <meta property="og:title" content="DeskDive | ~14–18 MB 原生 Rust 开源桌面操控工具（支持任意模型）">
-  <meta property="og:description" content="单文件 ~14–18 MB 原生 Rust 程序，可自选云端或本地模型操控 Linux、Windows 与 macOS 桌面，物理键鼠随时接管，高危操作需本地点击 Confirm。">
+  <meta property="og:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具（支持任意模型）">
+  <meta property="og:description" content="单文件 ~10–14 MB 原生 Rust 程序，可自选云端或本地模型操控 Linux、Windows 与 macOS 桌面，物理键鼠随时接管，高危操作需本地点击 Confirm。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://lymvista.github.io/DeskDive/zh/">
   <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
@@ -18,7 +22,7 @@
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="DeskDive | ~14–18 MB 原生 Rust 开源桌面操控工具">
+  <meta name="twitter:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具">
   <meta name="twitter:description" content="支持 DeepSeek、Gemini 4 Live、Ollama 与本地 Whisper/CUDA，附带物理接管暂停与本地 Confirm 确认闸门。">
   <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
 
@@ -31,17 +35,17 @@
         "name": "DeskDive 中文主页",
         "url": "https://lymvista.github.io/DeskDive/zh/",
         "inLanguage": "zh-CN",
-        "description": "~14–18 MB 原生 Rust 开源桌面操控工具，OpenAI Skydive 跨平台替代方案。"
+        "description": "~10–14 MB 原生 Rust 开源桌面操控工具，OpenAI Skydive 跨平台替代方案。"
       },
       {
         "@type": "SoftwareApplication",
         "name": "DeskDive",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.4.0",
+        "softwareVersion": "0.4.1",
         "license": "https://opensource.org/licenses/MIT",
         "url": "https://github.com/lymvista/DeskDive",
-        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.0",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -64,6 +68,7 @@
         <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
         <a href="../local-first/">纯本地运行</a>
         <a href="./" aria-current="page">简体中文</a>
+        <a href="../ru/">Русский</a>
         <a href="https://github.com/lymvista/DeskDive">GitHub</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>
@@ -75,8 +80,8 @@
 
   <main class="container">
     <section class="hero">
-      <span class="eyebrow">Release v0.4.0 · MIT OR Apache-2.0</span>
-      <h1>~14–18 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案。</h1>
+      <span class="eyebrow">Release v0.4.1 · MIT OR Apache-2.0</span>
+      <h1>~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案。</h1>
       <p class="lead">
         DeskDive 把屏幕采帧和语音指令接给你自己选的<strong>任意模型</strong>，同时把键鼠接管暂停、急停和高危点击确认严格留在本地机器上。
       </p>
@@ -93,7 +98,7 @@
     <section aria-label="实测关键数据">
       <div class="metrics-strip">
         <div class="metric-card">
-          <div class="metric-val">~14–18 MB</div>
+          <div class="metric-val">~10–14 MB</div>
           <div class="metric-label">单文件原生 Rust 程序，不带 Electron</div>
         </div>
         <div class="metric-card">
@@ -164,39 +169,39 @@
           <thead>
             <tr>
               <th>对比项</th>
-              <th class="highlight-col">DeskDive (v0.4.0)</th>
+              <th class="highlight-col">DeskDive (v0.4.1)</th>
               <th>OpenAI Skydive</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td data-label="对比项"><strong>开源协议</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
               <td data-label="OpenAI Skydive">闭源专有软件</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>模型接入</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
               <td data-label="OpenAI Skydive">仅限 OpenAI 自家模型</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>操作系统</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
               <td data-label="OpenAI Skydive">macOS 与 Windows ChatGPT 桌面端（无 Linux）</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>成本与地区限制</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">~14–18 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">~10–14 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
               <td data-label="OpenAI Skydive">常规需 ChatGPT Pro（$100–$500/月）或 Business Premium（$125/月），受周额度限制且欧洲/英国/瑞士个人版不可用；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>MCP 与脚本自动化</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
               <td data-label="OpenAI Skydive">消费级桌面聊天窗口</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>急停与防误点</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
               <td data-label="OpenAI Skydive">由客户端内部托管</td>
             </tr>
           </tbody>
@@ -225,11 +230,12 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>DeskDive v0.4.0 · 采用 MIT OR Apache-2.0 双许可</span>
+      <span>DeskDive v0.4.1 · 采用 MIT OR Apache-2.0 双许可</span>
       <div class="footer-links">
         <a href="../">English</a>
         <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
         <a href="../local-first/">纯本地运行</a>
+        <a href="../ru/">Русский</a>
         <a href="https://github.com/lymvista/DeskDive">GitHub</a>
         <a href="../llms-full.txt">llms-full.txt</a>
       </div>

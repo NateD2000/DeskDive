@@ -9,6 +9,19 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+// The catalog's localized duration verb, with the same unit in every locale.
+const TIMEOUT: K = K::ActivityWait;
+
+fn timeout_label(ui: Ui) -> String {
+    format!("{} (s)", ui.text(TIMEOUT))
+}
+
+fn timeout_value(provider: &ProviderConfig, ui: Ui) -> String {
+    provider
+        .timeout_secs
+        .map_or_else(|| ui.text(K::TuiDefault).into(), |n| n.to_string())
+}
+
 pub(super) const ROLES: [Role; 5] = [
     Role::Brain,
     Role::Decide,
@@ -326,6 +339,9 @@ impl ProviderForm {
         if kind_of(&self.provider) == "qwen-omni-realtime" {
             fields.extend([K::SetupDashscopeRegion, K::ModelsWorkspace])
         }
+        if !self.setup {
+            fields.push(TIMEOUT);
+        }
         fields.push(K::ModelsApiKey);
         if self.setup && !self.provider.supports_role("brain") {
             fields.push(K::ModelsBind)
@@ -368,6 +384,7 @@ impl ProviderForm {
             K::ModelsThinking => ui.text(thinking_key(p.thinking)).into(),
             K::SetupDashscopeRegion => ui.text(region_key(p.region.unwrap_or_default())).into(),
             K::ModelsWorkspace => p.workspace_id.clone().unwrap_or_default(),
+            TIMEOUT => timeout_value(p, ui),
             K::ModelsApiKey => {
                 if self.secret.is_some() {
                     "********".into()
@@ -460,6 +477,19 @@ impl ProviderForm {
                             self.provider = draft;
                         }
                         K::ModelsWorkspace => self.provider.workspace_id = value,
+                        TIMEOUT => {
+                            self.provider.timeout_secs = if raw.is_empty() {
+                                None
+                            } else {
+                                // TOML integers have a signed 64-bit range.
+                                Some(
+                                    raw.parse::<u64>()
+                                        .ok()
+                                        .filter(|&n| n > 0 && i64::try_from(n).is_ok())
+                                        .ok_or(K::TuiSaveFailed)?,
+                                )
+                            };
+                        }
                         K::ModelsApiKey => {
                             self.secret = Some(SecretValue::new(value.ok_or(K::ModelsKeyInvalid)?))
                         }
@@ -538,6 +568,9 @@ impl ProviderForm {
                         )),
                         K::ModelsBind => Input::Choose(index(&roles, &self.role)),
                         K::ModelsApiKey => Input::Edit(Editor::default()),
+                        TIMEOUT if self.provider.timeout_secs.is_none() => {
+                            Input::Edit(Editor::default())
+                        }
                         K::TuiSave => {
                             self.validate(cfg)?;
                             return Ok(Save);
@@ -595,6 +628,7 @@ impl ProviderForm {
                     K::ModelsAdd
                 }));
                 page.body.blank();
+                let timeout = timeout_label(ui);
                 for (i, k) in fields.into_iter().enumerate() {
                     if k == K::TuiSave {
                         page.body.blank();
@@ -607,7 +641,7 @@ impl ProviderForm {
                     };
                     page.body.field(
                         i == self.selected,
-                        ui.text(k),
+                        if k == TIMEOUT { &timeout } else { ui.text(k) },
                         &self.value(k, ui),
                         edit,
                         k == K::ModelsApiKey,
@@ -620,6 +654,9 @@ impl ProviderForm {
                             ui.safe(&self.shared.join(", "))
                         ))
                     }
+                }
+                if field == TIMEOUT {
+                    page.notice = format!(">= 1 s    [ ]  {}", ui.text(K::TuiDefault));
                 }
                 if self.writing() {
                     page.hints.extend(EDIT_KEYS)
@@ -710,6 +747,14 @@ impl Models {
     }
     fn provider(&self) -> Option<&String> {
         self.cfg.providers.keys().nth(self.selected)
+    }
+    pub fn selected_uplink(&self) -> Option<&str> {
+        let first = self.cfg.providers.len() + 1 + ROLES.len();
+        self.cfg
+            .uplinks
+            .keys()
+            .nth(self.selected.checked_sub(first)?)
+            .map(String::as_str)
     }
     fn role(&self) -> Option<Role> {
         ROLES
@@ -1289,6 +1334,14 @@ impl Models {
                 body.field(false, t(k), &v, None, false, ui)
             }
         }
+        body.field(
+            false,
+            &timeout_label(ui),
+            &timeout_value(&p, ui),
+            None,
+            false,
+            ui,
+        );
         body.blank();
         body.push(self.probe_label(ui));
         let used = users(&self.cfg, &name);
@@ -1307,7 +1360,12 @@ impl Models {
             )
         }
     }
-    pub fn render<'a>(&'a self, page: &mut Page, base: &'a Scroll) -> &'a Scroll {
+    pub fn render<'a>(
+        &'a self,
+        page: &mut Page,
+        base: &'a Scroll,
+        uplink: Option<&UplinkJob>,
+    ) -> &'a Scroll {
         let ui = page.ui;
         let t = |k| ui.text(k);
         let name = self.provider().map_or("", String::as_str);
@@ -1355,17 +1413,32 @@ impl Models {
                     body.blank();
                     body.heading(t(K::ModelsUplinks));
                     for (i, (name, u)) in self.cfg.uplinks.iter().enumerate() {
+                        let selected = self.selected == n + 1 + ROLES.len() + i;
                         body.item(
-                            self.selected == n + 6 + i,
+                            selected,
                             format!(
                                 "{}    {}",
                                 ui.safe(name),
                                 t(if u.enabled { K::TuiOn } else { K::TuiOff })
                             ),
-                        )
+                        );
+                        if selected && let Some(job) = uplink.filter(|job| job.name == *name) {
+                            if let Some(detail) = &mut page.detail {
+                                detail.heading(ui.safe(name));
+                                detail.blank();
+                                job.render(detail, ui);
+                            } else {
+                                job.render(body, ui);
+                                body.focus = body.lines.len().checked_sub(1);
+                            }
+                        }
                     }
                 }
-                if let Some(detail) = &mut page.detail {
+                if self.selected_uplink().is_some() {
+                    page.hints
+                        .extend([("a", K::ModelsAdd), ("b", K::ModelsBind)]);
+                    return base;
+                } else if let Some(detail) = &mut page.detail {
                     self.details(detail, ui)
                 } else if let Some((name, _)) = self.target() {
                     let mut p = self.cfg.providers[&name].clone();

@@ -819,7 +819,12 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     .unwrap();
     let socket = dir.path().join("run/mcp.sock");
     let task = spawn_ipc_server(&socket, server.clone()).unwrap();
-    let line = format!("{}\n", call(1, "desktop_observe", json!({})));
+    let line = format!(
+        "{}\n{}\n{}\n",
+        call(1, "desktop_observe", json!({})),
+        call(2, "desktop_observe", json!({"since_observation_id":1})),
+        call(3, "desktop_observe", json!({"since_observation_id":2})),
+    );
     let mut out = vec![];
     serve_rw_over_ipc(
         Arc::new(LocalIpcClient::new(socket)),
@@ -830,7 +835,26 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     .unwrap();
     server.cancellation_token().cancel();
     task.await.unwrap().unwrap();
-    let reply: Value = serde_json::from_slice(&out).unwrap();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 3);
+    for (id, reply) in [(2, &replies[1]), (3, &replies[2])] {
+        let result = &reply["result"];
+        assert_eq!(result["structuredContent"]["status"], "unchanged");
+        assert_eq!(
+            result["structuredContent"]["envelope"]["observation_id"],
+            id
+        );
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(
+        server.host().jpeg_encodes(),
+        1,
+        "only the initial image needs JPEG"
+    );
+    let reply = &replies[0];
     let geometry: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(geometry["monitors"], json!(monitors));

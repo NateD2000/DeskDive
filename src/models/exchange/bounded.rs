@@ -3,12 +3,14 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use futures::{FutureExt, StreamExt};
 use reqwest::RequestBuilder;
 use serde_json::Value;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::{Instant, timeout_at};
 
 use super::usage::{Billing, gemini_usage};
 use crate::{
@@ -34,10 +36,21 @@ pub(in crate::models) enum Reports<'a> {
     Gateway(Option<&'a UsageMeter>),
 }
 
+pub(in crate::models) fn request_timeout(billing: &Billing, profile_secs: Option<u64>) -> Duration {
+    Duration::from_secs(
+        billing
+            .route()
+            .map(|r| r.timeout_secs)
+            .or(profile_secs)
+            .unwrap_or(60),
+    )
+}
+
 /// Provider counters are cumulative within one attempt. The last report
 /// survives cancellation, invalid tools and rate-limited retries.
 pub(in crate::models) struct BoundedWire<'a> {
     records: Records,
+    deadline: Instant,
     billing: &'a Billing,
     _permit: Option<MutexGuard<'a, ()>>,
     reports: Reports<'a>,
@@ -49,13 +62,24 @@ impl<'a> BoundedWire<'a> {
     pub(in crate::models) async fn start(
         ctx: &Ctx,
         billing: &'a Billing,
+        timeout_secs: Option<u64>,
         reports: Reports<'a>,
         request: impl FnOnce() -> RequestBuilder,
     ) -> Result<Self, AttemptError> {
-        let permit = billing.reserve_http().await?;
-        ctx.check_budget()?;
+        // A fresh deadline covers admission, headers and the entire response body.
+        let deadline = Instant::now()
+            .checked_add(request_timeout(billing, timeout_secs))
+            .unwrap_or(ctx.deadline);
+        let (permit, records) = timeout_at(deadline, async {
+            let permit = billing.reserve_http().await?;
+            ctx.check_budget()?;
+            Ok::<_, AttemptError>((permit, Records::attempt(request()).await?))
+        })
+        .await
+        .map_err(|_| ModelError::DeadlineExceeded)??;
         Ok(Self {
-            records: Records::attempt(request()).await?,
+            records,
+            deadline,
             billing,
             _permit: permit,
             reports,
@@ -65,7 +89,10 @@ impl<'a> BoundedWire<'a> {
     }
 
     pub(in crate::models) async fn next(&mut self) -> Result<Option<Value>, AttemptError> {
-        let Some(mut event) = self.records.next_attempt().await? else {
+        let Some(mut event) = timeout_at(self.deadline, self.records.next_attempt())
+            .await
+            .map_err(|_| ModelError::DeadlineExceeded)??
+        else {
             return Ok(None);
         };
         if let Reports::Gateway(meter) = self.reports {
@@ -153,6 +180,7 @@ pub(in crate::models) struct Settings {
     pub motor: MotorMode,
     pub cache: ProviderCacheConfig,
     vision: Vision,
+    timeout_secs: Option<u64>,
     blocks: bool,
     billing: Billing,
     usage: UsageMeter,
@@ -260,10 +288,13 @@ impl<C: Codec> Client<C> {
         transport: Transport,
         profile: &ProfileConfig,
         motor: MotorMode,
-        vision: Vision,
+        mut vision: Vision,
     ) -> Result<Self, ModelError> {
         if transport.websocket() {
             return Err(ModelError::Config("Expected an HTTP model endpoint".into()));
+        }
+        if let Some(edge) = profile.vision_max_edge {
+            vision.vision_max_edge = edge;
         }
         Ok(Self {
             config: Settings {
@@ -272,6 +303,7 @@ impl<C: Codec> Client<C> {
                 motor,
                 cache: profile.cache.clone().unwrap_or_default(),
                 vision: vision.validate()?,
+                timeout_secs: profile.timeout_secs,
                 blocks: false,
                 billing: Billing::default(),
                 usage: UsageMeter::default(),
@@ -287,6 +319,9 @@ impl<C: Codec> Client<C> {
         // when it speaks a protocol whose hosted preset has a default.
         if let Some(route) = billing.route() {
             config.model.clone_from(&route.model);
+            if let Some(edge) = route.vision_max_edge {
+                config.vision.vision_max_edge = edge;
+            }
         }
         config.billing = billing;
         config.blocks = blocks;
@@ -311,6 +346,7 @@ impl<C: Codec> Client<C> {
         let mut wire = BoundedWire::start(
             ctx,
             &cfg.billing,
+            cfg.timeout_secs,
             Reports::Cumulative(Some(&cfg.usage)),
             || {
                 if retry {

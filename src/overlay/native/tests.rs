@@ -978,7 +978,7 @@ fn audit_queued_stop_precedes_dpi_redraw() {
 #[test]
 fn audit_live_stop_is_fixed_in_display_pixels() {
     let mut hud = live_hud();
-    for width in [1920, 320] {
+    for width in [1920, 320, 220] {
         hud.windows.dock = Some(Rect {
             x: -2048,
             y: 117,

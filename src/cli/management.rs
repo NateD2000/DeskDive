@@ -7,6 +7,55 @@ use crate::config::{
 use crate::models::ModelError;
 use serde_json::{Value, json, to_value};
 
+impl crate::daemon::SteerDelivery {
+    pub(crate) fn message(self) -> MsgKey {
+        match self {
+            Self::Queued => MsgKey::UplinkSteerQueued,
+            Self::Forwarded => MsgKey::UplinkSteerForwarded,
+        }
+    }
+}
+
+pub(super) fn print_uplink(
+    out: &mut impl Write,
+    response: IpcResponse,
+    catalog: I18nCatalog,
+) -> io::Result<()> {
+    use MsgKey::*;
+    let t = |key| catalog.text(key);
+    match response {
+        IpcResponse::Steered(receipt) => {
+            writeln!(out, "{}  {}", t(CliLabelJob), receipt.job_ref.0)?;
+            writeln!(out, "{}", t(receipt.delivery.message()))
+        }
+        IpcResponse::UplinkProgress(page) => {
+            writeln!(out, "{}  {}", t(CliLabelJob), page.job_ref.0)?;
+            let state = if page.finished {
+                StatusStopped
+            } else {
+                StatusRunning
+            };
+            writeln!(
+                out,
+                "{}  {}  #{}",
+                t(UplinkProgress),
+                t(state),
+                page.next_cursor
+            )?;
+            for entry in page.entries {
+                writeln!(
+                    out,
+                    "  #{}  {}",
+                    entry.seq,
+                    entry.message.replace(char::is_control, " ")
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagementError {
     pub code: ExitStatusCode,
@@ -47,14 +96,28 @@ pub fn ipc_output(result: io::Result<IpcResponse>) -> Result<Value, ExitStatusCo
             crate::control::SessionResetOutcome::ReviewActive
             | crate::control::SessionResetOutcome::AgentPermissionActive,
         ) => Err(ExitStatusCode::Blocked),
-        IpcResponse::Error { code, .. } => Err(match code.as_str() {
-            "blocked" | "busy" | "session_busy" | "revision_conflict" => ExitStatusCode::Blocked,
-            "config" | "invalid_data" | "invalid_request" => ExitStatusCode::Config,
-            "unavailable" | "control_unavailable" => ExitStatusCode::Unavailable,
-            "usage" => ExitStatusCode::Usage,
-            _ => ExitStatusCode::Runtime,
-        }),
+        IpcResponse::Error { code, message } => {
+            if code == "steer_timeout" {
+                eprintln!("{}", message.replace(char::is_control, " "));
+            }
+            Err(ipc_error_exit(&code))
+        }
         response => to_value(response).map_err(|_| ExitStatusCode::Runtime),
+    }
+}
+
+pub fn ipc_error_exit(code: &str) -> ExitStatusCode {
+    match code {
+        // State conflicts, capacity and permissions block the requested transition.
+        "blocked" | "busy" | "session_busy" | "revision_conflict" | "already_active"
+        | "not_active" | "disk_full" | "permission_denied" => ExitStatusCode::Blocked,
+        "config" | "invalid_data" | "invalid_request" => ExitStatusCode::Config,
+        "unavailable" | "control_unavailable" | "no_ffmpeg" | "clean_unsupported" => {
+            ExitStatusCode::Unavailable
+        }
+        "usage" => ExitStatusCode::Usage,
+        // Encoder and filesystem failures are runtime errors.
+        _ => ExitStatusCode::Runtime,
     }
 }
 
@@ -64,7 +127,7 @@ pub async fn dispatch_daemon(
     action: DaemonCommand,
 ) -> Result<Value, ExitStatusCode> {
     match action {
-        DaemonCommand::Status => ipc_output(ipc.request(IpcRequest::Status).await),
+        DaemonCommand::Status => ipc_output(ipc.status().await),
         DaemonCommand::Stop => ipc_output(ipc.request(IpcRequest::Shutdown).await),
         DaemonCommand::Start => process
             .start()
@@ -105,6 +168,7 @@ pub async fn dispatch_management(
             ipc_output(dispatch_uplink(ipc, action.unwrap_or_default()).await)?
         }
         Command::Session(action) => ipc_output(dispatch_session(ipc, action).await)?,
+        Command::Record { action } => ipc_output(dispatch_record(ipc, action).await)?,
         Command::Usage { days } => {
             to_value(dispatch_usage(ledger, days).map_err(|_| ExitStatusCode::Runtime)?)?
         }

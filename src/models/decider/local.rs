@@ -61,7 +61,15 @@ impl LocalDecider {
             };
             phrase = rest;
         }
-        for prefix in ["could you ", "can you ", "please ", "请", "帮我"] {
+        for prefix in [
+            "could you ",
+            "can you ",
+            "please ",
+            "请",
+            "帮我",
+            "можешь ",
+            "пожалуйста ",
+        ] {
             phrase = phrase.strip_prefix(prefix).unwrap_or(phrase).trim_start();
         }
         if chatter(phrase) {
@@ -94,6 +102,11 @@ fn chatter(phrase: &str) -> bool {
             | "嗯"
             | "好的"
             | "谢谢"
+            | "привет"
+            | "спасибо"
+            | "хорошо"
+            | "ладно"
+            | "угу"
     ) || [
         "i ",
         "we ",
@@ -117,9 +130,41 @@ fn chatter(phrase: &str) -> bool {
 
 fn instruction(phrase: &str) -> bool {
     let verbs = [
-        "click", "open", "close", "launch", "scroll", "type", "press", "paste", "copy", "select",
-        "switch", "drag", "move", "save", "delete", "stop", "cancel", "minimize", "maximize",
+        "click",
+        "open",
+        "close",
+        "launch",
+        "scroll",
+        "type",
+        "press",
+        "paste",
+        "copy",
+        "select",
+        "switch",
+        "drag",
+        "move",
+        "save",
+        "delete",
+        "stop",
+        "cancel",
+        "minimize",
+        "maximize",
         "focus",
+        "нажми",
+        "кликни",
+        "открой",
+        "закрой",
+        "введи",
+        "напечатай",
+        "прокрути",
+        "переключи",
+        "сохрани",
+        "удали",
+        "стоп",
+        "отмени",
+        "скопируй",
+        "вставь",
+        "перетащи",
     ];
     phrase
         .split_whitespace()
@@ -162,6 +207,11 @@ impl Decider for LocalDecider {
             })
             .await
         })
+    }
+    fn assess_condition(&self, _: Ctx, _: ConditionInput) -> Decision<ConditionVerdict> {
+        Box::pin(ready(Ok(ConditionVerdict::Uncertain {
+            reason: "Local frame comparison cannot evaluate a visual condition".into(),
+        })))
     }
     fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
         Box::pin(async move {
@@ -275,6 +325,16 @@ fn sensitive(text: &str) -> bool {
         "publish",
         "trash",
         "reset",
+        "удалить",
+        "отправить",
+        "оплатить",
+        "очистить",
+        "купить",
+        "подтвердить",
+        "разрешить",
+        "перевести",
+        "опубликовать",
+        "перезаписать",
     ];
     text.split_whitespace().any(|word| terms.contains(&word))
         || [
@@ -306,6 +366,9 @@ fn risky(input: &RiskInput) -> bool {
                     .iter()
                     .any(|s| sensitive(s))
                 || blank()
+        }
+        Update::Ready(action @ (Action::Move { target } | Action::Scroll { target, .. })) => {
+            target_risk(target) || crate::control::ControlValidation::action(action).is_err()
         }
         Update::Ready(Action::Click { target, .. }) => target_risk(target) || blank(),
         Update::Ready(Action::Drag { from, to }) => target_risk(from) || target_risk(to) || blank(),

@@ -137,18 +137,34 @@ impl FrameSignature {
         let (width, height) = frame.dimensions();
         // Average all pixels in each bin. Repeat source pixels for tiny captures.
         if width != 0 && height != 0 {
-            for (i, cell) in luma.iter_mut().enumerate() {
-                let xs = bin(i % GRID_WIDTH, GRID_WIDTH, width);
-                let ys = bin(i / GRID_WIDTH, GRID_HEIGHT, height);
-                let count = xs.len() as u64 * ys.len() as u64;
-                let mut sum = 0u64;
+            let raw = frame.as_raw();
+            let stride = width as usize * 4;
+            let x_bins: [(usize, usize); GRID_WIDTH] = std::array::from_fn(|gx| {
+                let xs = bin(gx, GRID_WIDTH, width);
+                (xs.start as usize, xs.end as usize)
+            });
+            for gy in 0..GRID_HEIGHT {
+                let ys = bin(gy, GRID_HEIGHT, height);
+                let y_count = ys.len() as u64;
+                let mut row_sums = [0u64; GRID_WIDTH];
                 for y in ys {
-                    for x in xs.clone() {
-                        let [r, g, b, _] = frame.get_pixel(x, y).0;
-                        sum += 77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b);
+                    let row_start = y as usize * stride;
+                    let row = &raw[row_start..row_start + stride];
+                    for (sum, &(x0, x1)) in row_sums.iter_mut().zip(&x_bins) {
+                        let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                        for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                            r += u32::from(px[0]);
+                            g += u32::from(px[1]);
+                            b += u32::from(px[2]);
+                        }
+                        *sum += 77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b);
                     }
                 }
-                *cell = ((sum + 128 * count) / (256 * count)) as u8;
+                let luma_row = &mut luma[gy * GRID_WIDTH..(gy + 1) * GRID_WIDTH];
+                for ((cell, &sum), &(x0, x1)) in luma_row.iter_mut().zip(&row_sums).zip(&x_bins) {
+                    let count = (x1 - x0) as u64 * y_count;
+                    *cell = ((sum + 128 * count) / (256 * count)) as u8;
+                }
             }
         }
         Self {
@@ -565,5 +581,59 @@ mod tests {
         let mut after = observation(2, &[]);
         after.bounds.width = 320;
         assert_eq!(compare(&before, &after), RoiComparison::Inconclusive);
+    }
+
+    #[test]
+    fn row_major_signature_matches_pixel_by_pixel_reference() {
+        fn reference(frame: &image::RgbaImage) -> FrameSignature {
+            let mut luma = Box::new([0; GRID_WIDTH * GRID_HEIGHT]);
+            let (width, height) = frame.dimensions();
+            if width != 0 && height != 0 {
+                for (i, cell) in luma.iter_mut().enumerate() {
+                    let xs = bin(i % GRID_WIDTH, GRID_WIDTH, width);
+                    let ys = bin(i / GRID_WIDTH, GRID_HEIGHT, height);
+                    let count = xs.len() as u64 * ys.len() as u64;
+                    let mut sum = 0u64;
+                    for y in ys {
+                        for x in xs.clone() {
+                            let [r, g, b, _] = frame.get_pixel(x, y).0;
+                            sum += 77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b);
+                        }
+                    }
+                    *cell = ((sum + 128 * count) / (256 * count)) as u8;
+                }
+            }
+            FrameSignature {
+                digest: xxhash_rust::xxh3::xxh3_64(luma.as_slice()),
+                luma,
+            }
+        }
+
+        for (w, h) in [
+            (0, 0),
+            (1, 1),
+            (7, 5),
+            (255, 159),
+            (256, 160),
+            (257, 161),
+            (1366, 768),
+            (1920, 1080),
+        ] {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xff) as u8,
+                    ((x.wrapping_mul(7) + y.wrapping_mul(53)) & 0xff) as u8,
+                    ((x.wrapping_add(y).wrapping_mul(13)) & 0xff) as u8,
+                    255,
+                ])
+            });
+            let actual = FrameSignature::new(&img);
+            let expected = reference(&img);
+            assert_eq!(
+                actual.digest, expected.digest,
+                "digest mismatch for {w}x{h}"
+            );
+            assert_eq!(actual.luma, expected.luma, "luma mismatch for {w}x{h}");
+        }
     }
 }

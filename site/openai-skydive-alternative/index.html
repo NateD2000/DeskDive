@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="../styles.css">
 
   <meta property="og:title" content="DeskDive vs OpenAI Skydive (December 2026 Comparison)">
-  <meta property="og:description" content="Compare DeskDive (~14–18 MB MIT/Apache Rust binary, any model, local safety gate) with OpenAI Skydive (macOS &amp; Windows ChatGPT app, no Linux, ChatGPT Pro tiers).">
+  <meta property="og:description" content="Compare DeskDive (~10–14 MB MIT/Apache Rust binary, any model, local safety gate) with OpenAI Skydive (macOS &amp; Windows ChatGPT app, no Linux, ChatGPT Pro tiers).">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://lymvista.github.io/DeskDive/openai-skydive-alternative/">
   <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
@@ -36,14 +36,14 @@
           "@type": "Person",
           "name": "lymvista"
         },
-        "description": "Comparison of DeskDive v0.4.0 and OpenAI Skydive covering licensing, model flexibility, OS support, pricing, and measured RTX 4090 / i9-14900KF benchmarks."
+        "description": "Comparison of DeskDive v0.4.1 and OpenAI Skydive covering licensing, model flexibility, OS support, pricing, and measured RTX 4090 / i9-14900KF benchmarks."
       },
       {
         "@type": "SoftwareApplication",
         "name": "DeskDive",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.4.0",
+        "softwareVersion": "0.4.1",
         "license": "https://opensource.org/licenses/MIT",
         "url": "https://github.com/lymvista/DeskDive",
         "offers": {
@@ -60,7 +60,7 @@
             "name": "How does DeskDive differ from OpenAI Skydive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "OpenAI Skydive is a proprietary feature inside the macOS and Windows ChatGPT desktop apps (no Linux) tied to OpenAI models and ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) plans, with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027. DeskDive is a ~14–18 MB MIT OR Apache-2.0 Rust binary supporting any model, Linux (X11 and Wayland), macOS, Windows, and local MCP automation."
+              "text": "OpenAI Skydive is a proprietary feature inside the macOS and Windows ChatGPT desktop apps (no Linux) tied to OpenAI models and ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) plans, with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027. DeskDive is a ~10–14 MB MIT OR Apache-2.0 Rust binary supporting any model, Linux (X11 and Wayland), macOS, Windows, and local MCP automation."
             }
           },
           {
@@ -121,39 +121,39 @@
           <thead>
             <tr>
               <th>Dimension</th>
-              <th class="highlight-col">DeskDive (v0.4.0)</th>
+              <th class="highlight-col">DeskDive (v0.4.1)</th>
               <th>OpenAI Skydive</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td data-label="Dimension"><strong>License</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">MIT OR Apache-2.0 (open source)</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">MIT OR Apache-2.0 (open source)</td>
               <td data-label="OpenAI Skydive">Proprietary</td>
             </tr>
             <tr>
               <td data-label="Dimension"><strong>Models</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col"><strong>Any model</strong> (OpenAI-compatible APIs, DeepSeek, Gemini 4 Live, Ollama, local CUDA workers; live-tested with DeepSeek, Gemini 4 Live, Dexter-1-0.8B, VLX-Decide-1.0-2B)</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>Any model</strong> (OpenAI-compatible APIs, DeepSeek, Gemini 4 Live, Ollama, local CUDA workers; live-tested with DeepSeek, Gemini 4 Live, Dexter-1-0.8B, VLX-Decide-1.0-2B)</td>
               <td data-label="OpenAI Skydive">OpenAI models only</td>
             </tr>
             <tr>
               <td data-label="Dimension"><strong>Operating systems</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">Linux (X11 and Wayland), Windows, and macOS</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux (X11 and Wayland), Windows, and macOS</td>
               <td data-label="OpenAI Skydive">macOS &amp; Windows ChatGPT desktop app (no Linux)</td>
             </tr>
             <tr>
               <td data-label="Dimension"><strong>Pricing &amp; limits</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">Free open-source ~14–18 MB binary; pay your chosen API provider or run locally on your GPU</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Free open-source ~10–14 MB binary; pay your chosen API provider or run locally on your GPU</td>
               <td data-label="OpenAI Skydive">ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo); 1 hr/week holiday promo for eligible Plus &amp; Business Standard users through Jan 2, 2027; weekly operating caps; personal Plus and Pro excluded in EEA, UK, and Switzerland</td>
             </tr>
             <tr>
               <td data-label="Dimension"><strong>Agent host integration</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">Built-in <code>deskdive mcp</code> stdio JSON-RPC server + <code>doctor --json</code> + <code>bench --json</code></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Built-in <code>deskdive mcp</code> stdio JSON-RPC server + <code>doctor --json</code> + <code>bench --json</code></td>
               <td data-label="OpenAI Skydive">Consumer desktop UI (macOS &amp; Windows)</td>
             </tr>
             <tr>
               <td data-label="Dimension"><strong>Safety &amp; takeover</strong></td>
-              <td data-label="DeskDive (v0.4.0)" class="highlight-col">Physical cursor/keystroke immediate pause, double-Escape / HUD Stop, local <code>Confirm</code> gate unreachable via MCP</td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Physical cursor/keystroke immediate pause, double-Escape / HUD Stop, local <code>Confirm</code> gate unreachable via MCP</td>
               <td data-label="OpenAI Skydive">Managed inside OpenAI desktop client</td>
             </tr>
           </tbody>
@@ -162,7 +162,7 @@
 
       <article class="card" style="margin-top: 20px;">
         <h3>Why developers pick DeskDive</h3>
-        <p>You get a single ~14–18 MB native Rust binary across Linux, Windows, and macOS, full freedom to route between DeepSeek, Gemini Live, Ollama, and local CUDA workers, a built-in stdio MCP server for coding agents, and millisecond local safety controls that MCP cannot bypass.</p>
+        <p>You get a single ~10–14 MB native Rust binary across Linux, Windows, and macOS, full freedom to route between DeepSeek, Gemini Live, Ollama, and local CUDA workers, a built-in stdio MCP server for coding agents, and millisecond local safety controls that MCP cannot bypass.</p>
       </article>
     </section>
 
@@ -181,8 +181,8 @@
           <tbody>
             <tr>
               <td data-label="Metric / Model">Release binary size</td>
-              <td data-label="Condition"><code>v0.4.0</code> Linux x86_64 release ELF (<code>deskdive</code>)</td>
-              <td data-label="Measured result">18,953,976 bytes (18.1 MiB, includes Wayland + TUI)</td>
+              <td data-label="Condition"><code>v0.4.1</code> Linux x86_64 release ELF (<code>deskdive</code>)</td>
+              <td data-label="Measured result">14,500,800 bytes (13.8 MiB, fat-LTO stripped, includes Wayland + TUI)</td>
             </tr>
             <tr>
               <td data-label="Metric / Model">Live 1080p capture (MIT-SHM)</td>
@@ -229,7 +229,7 @@
       <div class="faq-list">
         <article class="faq-item">
           <h3>How does DeskDive differ from OpenAI Skydive?</h3>
-          <p>OpenAI Skydive is a proprietary feature inside the macOS and Windows ChatGPT desktop apps (no Linux) tied to OpenAI models and ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) plans, with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027. DeskDive is a ~14–18 MB MIT OR Apache-2.0 Rust binary supporting any model, Linux (X11 and Wayland), macOS, Windows, and local MCP automation.</p>
+          <p>OpenAI Skydive is a proprietary feature inside the macOS and Windows ChatGPT desktop apps (no Linux) tied to OpenAI models and ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) plans, with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027. DeskDive is a ~10–14 MB MIT OR Apache-2.0 Rust binary supporting any model, Linux (X11 and Wayland), macOS, Windows, and local MCP automation.</p>
         </article>
         <article class="faq-item">
           <h3>How fast is DeskDive?</h3>
@@ -250,7 +250,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>DeskDive v0.4.0 · Dual-licensed MIT OR Apache-2.0</span>
+      <span>DeskDive v0.4.1 · Dual-licensed MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../notes/">Notes</a>
