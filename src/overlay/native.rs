@@ -30,21 +30,6 @@ pub(super) use animation::Animation;
 pub(super) use animation::Cues;
 use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
-/// The face turned 90° clockwise, for a pill docked on a side edge.
-fn turn_clockwise(face: &Pixmap) -> Pixmap {
-    let (w, h) = (face.width() as usize, face.height() as usize);
-    let Some(mut out) = Pixmap::new(h as u32, w as u32) else {
-        return face.clone();
-    };
-    let to = out.pixels_mut();
-    for (y, row) in face.pixels().chunks(w).enumerate() {
-        for (x, pixel) in row.iter().enumerate() {
-            to[x * h + (h - 1 - y)] = *pixel;
-        }
-    }
-    out
-}
-
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
 
@@ -1272,11 +1257,7 @@ impl<S: Surfaces> Hud<S> {
             let face = self
                 .renderer
                 .pill(state, layout, text, self.animation.phase())?;
-            self.pill = Some(if layout.vertical {
-                turn_clockwise(&face)
-            } else {
-                face
-            });
+            self.pill = Some(face);
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);

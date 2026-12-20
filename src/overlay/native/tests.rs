@@ -2492,30 +2492,8 @@ fn dragging_the_pill_body_docks_it_upright_on_a_side_edge() {
     let pill = hud.pill.as_ref().unwrap();
     assert_eq!(
         (pill.width(), pill.height()),
-        (l.bounds.height, l.bounds.width)
+        (l.bounds.width, l.bounds.height)
     );
-    assert_eq!(hud.chrome.input(l).unwrap().width, l.bounds.height);
-}
-
-#[test]
-fn turning_the_face_matches_the_input_mapping() {
-    let mut face = Pixmap::new(3, 2).unwrap();
-    for (i, p) in face.pixels_mut().iter_mut().enumerate() {
-        *p = tiny_skia::PremultipliedColorU8::from_rgba(i as u8, 0, 0, 255).unwrap();
-    }
-    let turned = turn_clockwise(&face);
-    assert_eq!((turned.width(), turned.height()), (2, 3));
-    let mut l = PillLayout::new(&scene(PillState::Ready), SCREEN);
-    l.bounds.width = 3;
-    l.bounds.height = 2;
-    l.vertical = true;
-    for wy in 0..3 {
-        for wx in 0..2 {
-            let (x, y) = l.unrotate((wx, wy));
-            assert_eq!(
-                turned.pixel(wx as u32, wy as u32),
-                face.pixel(x as u32, y as u32)
-            );
-        }
-    }
+    assert!(l.bounds.height > l.bounds.width);
+    assert_eq!(hud.chrome.input(l).unwrap().width, l.bounds.width);
 }
