@@ -307,6 +307,9 @@ pub struct UiSettings {
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
     pub onboarding_completed: bool,
+    /// Pin the pill to the top center; dragging it does nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_pill: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -30,6 +30,21 @@ pub(super) use animation::Animation;
 pub(super) use animation::Cues;
 use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
+/// The face turned 90° clockwise, for a pill docked on a side edge.
+fn turn_clockwise(face: &Pixmap) -> Pixmap {
+    let (w, h) = (face.width() as usize, face.height() as usize);
+    let Some(mut out) = Pixmap::new(h as u32, w as u32) else {
+        return face.clone();
+    };
+    let to = out.pixels_mut();
+    for (y, row) in face.pixels().chunks(w).enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            to[x * h + (h - 1 - y)] = *pixel;
+        }
+    }
+    out
+}
+
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
 
@@ -538,6 +553,8 @@ struct Hud<S> {
     expired_presentation: Option<u64>,
     last_panel_gen: Option<u64>,
     options: HudOptions,
+    /// Press point of a pill drag, and whether it has moved yet.
+    pill_drag: Option<((i32, i32), bool)>,
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -592,6 +609,7 @@ impl<S: Surfaces> Hud<S> {
             expired_presentation: None,
             last_panel_gen: Some(0),
             options,
+            pill_drag: None,
             shared,
             context: HudContext::default(),
             animation: Animation::default(),
@@ -1111,6 +1129,8 @@ impl<S: Surfaces> Hud<S> {
             &self.options,
             &mut layout,
         );
+        // The companion places itself; only the pill turns.
+        layout.vertical &= !self.chrome.compact;
         if self.canvas_presentation == self.context.presentation
             && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
             && let Some(card) = &mut layout.card
@@ -1249,10 +1269,14 @@ impl<S: Surfaces> Hud<S> {
                 PillState::Listening => &self.animation.partial,
                 _ => "",
             };
-            self.pill = Some(
-                self.renderer
-                    .pill(state, layout, text, self.animation.phase())?,
-            );
+            let face = self
+                .renderer
+                .pill(state, layout, text, self.animation.phase())?;
+            self.pill = Some(if layout.vertical {
+                turn_clockwise(&face)
+            } else {
+                face
+            });
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
@@ -1328,7 +1352,7 @@ impl<S: Surfaces> Hud<S> {
                 canvas: (full || !damage.is_empty()).then_some(&canvas.pixels),
                 damage: (!full).then_some(&damage),
                 workspace: self.workspace,
-                pill_bounds: layout.bounds,
+                pill_bounds: layout.window(),
                 pill,
                 panel: self.chrome.view.as_ref().map(|p| (&p.pixels, p.bounds)),
                 panel_dirty,
@@ -1374,6 +1398,60 @@ impl<S: Surfaces> Hud<S> {
         }
         self.events.send(event);
         Ok(())
+    }
+
+    /// Drag the pill by its body; it slides along the nearest screen edge.
+    /// Returns true when the pill must be laid out again.
+    fn drag_pill(
+        &mut self,
+        input: &UiInput,
+        (x, y): (i32, i32),
+        state: &PillState,
+        now: Instant,
+    ) -> bool {
+        let Some(layout) = &self.layout else {
+            return false;
+        };
+        match input {
+            UiInput::Press(..) => {
+                let window = layout.window();
+                let (lx, ly) = layout.unrotate((x - window.x, y - window.y));
+                // Controls keep their clicks; only the body drags.
+                let body = window.contains(x, y)
+                    && Chrome::allows_panel(state, &self.context.presentation)
+                    && layout
+                        .hit_test(state, lx, ly, now, InputSource::Physical)
+                        .is_none();
+                self.pill_drag = body.then_some(((x, y), false));
+                false
+            }
+            UiInput::Motion(..) => {
+                let Some(((sx, sy), moved)) = &mut self.pill_drag else {
+                    return false;
+                };
+                let started = !*moved;
+                if started {
+                    if ((x - *sx) as f32).hypot((y - *sy) as f32) <= 5. * layout.scale {
+                        return false;
+                    }
+                    *moved = true;
+                    // The press already opened the panel; a drag is not a click.
+                    self.chrome.close();
+                }
+                let dock = PillDock::nearest(layout.host, (x, y));
+                let changed = self.options.dock != Some(dock);
+                self.options.dock = Some(dock);
+                started || changed
+            }
+            _ => {
+                if let Some((_, true)) = self.pill_drag.take()
+                    && let Some(dock) = self.options.dock
+                {
+                    layout::save_pill_dock(dock);
+                }
+                false
+            }
+        }
     }
 
     fn click(
@@ -1521,13 +1599,8 @@ impl<S: Surfaces> Hud<S> {
             match input {
                 UiInput::Redraw => redraw = true,
                 UiInput::Click(x, y, source, captured_at) => {
-                    self.click(
-                        &state,
-                        (x, y),
-                        None,
-                        None,
-                        (source, captured_at, !has_press),
-                    )?;
+                    let local = self.layout.as_ref().map_or((x, y), |l| l.unrotate((x, y)));
+                    self.click(&state, local, None, None, (source, captured_at, !has_press))?;
                 }
                 UiInput::RootClick {
                     source,
@@ -1604,6 +1677,12 @@ impl<S: Surfaces> Hud<S> {
                     repaint |= hovered != self.chrome.motion.hovered
                         || matches!(input, UiInput::Release(..));
                 }
+                UiInput::Press(x, y) | UiInput::Motion(x, y) | UiInput::Release(x, y)
+                    if self.options.movable =>
+                {
+                    redraw |= self.drag_pill(&input, (x, y), &state, now);
+                }
+                UiInput::CancelDrag => self.pill_drag = None,
                 UiInput::Escape | UiInput::FocusLost if self.chrome.open => {
                     self.chrome.close();
                     repaint = true;

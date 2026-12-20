@@ -2449,3 +2449,73 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     assert!(rows(&before, 60, 300) != rows(after, 60, 300));
     assert!(rows(&before, 430, 480) == rows(after, 430, 480));
 }
+
+#[test]
+fn dragging_the_pill_body_docks_it_upright_on_a_side_edge() {
+    let mut hud = Hud::with_options(
+        TestSurfaces::default(),
+        Events::default(),
+        HudOptions {
+            style: HudStyle::Pill,
+            movable: true,
+            ..Default::default()
+        },
+        Shared::default(),
+    );
+    hud.present_context(scene(PillState::Running), Some(HudContext::default()))
+        .unwrap();
+    let flat = hud.layout.as_ref().unwrap().clone();
+    assert!(!flat.vertical);
+    // A press on Stop never starts a drag.
+    let stop = flat.stop.unwrap();
+    let (sx, sy) = (flat.bounds.x + stop.x + 2, flat.bounds.y + stop.y + 2);
+    hud.windows
+        .inputs
+        .extend([UiInput::Press(sx, sy), UiInput::Motion(SCREEN.x + 2, 200)]);
+    hud.poll().unwrap();
+    assert_eq!(hud.options.dock, None);
+    hud.windows.inputs.push(UiInput::Release(SCREEN.x + 2, 200));
+    hud.poll().unwrap();
+
+    let body = (
+        flat.bounds.x + flat.status.x + 4,
+        flat.bounds.y + flat.bounds.height as i32 / 2,
+    );
+    hud.windows.inputs.extend([
+        UiInput::Press(body.0, body.1),
+        UiInput::Motion(SCREEN.x + 2, 200),
+    ]);
+    hud.poll().unwrap();
+    assert_eq!(hud.options.dock.map(|d| d.edge), Some(Edge::Left));
+    let l = hud.layout.as_ref().unwrap();
+    assert!(l.vertical);
+    let pill = hud.pill.as_ref().unwrap();
+    assert_eq!(
+        (pill.width(), pill.height()),
+        (l.bounds.height, l.bounds.width)
+    );
+    assert_eq!(hud.chrome.input(l).unwrap().width, l.bounds.height);
+}
+
+#[test]
+fn turning_the_face_matches_the_input_mapping() {
+    let mut face = Pixmap::new(3, 2).unwrap();
+    for (i, p) in face.pixels_mut().iter_mut().enumerate() {
+        *p = tiny_skia::PremultipliedColorU8::from_rgba(i as u8, 0, 0, 255).unwrap();
+    }
+    let turned = turn_clockwise(&face);
+    assert_eq!((turned.width(), turned.height()), (2, 3));
+    let mut l = PillLayout::new(&scene(PillState::Ready), SCREEN);
+    l.bounds.width = 3;
+    l.bounds.height = 2;
+    l.vertical = true;
+    for wy in 0..3 {
+        for wx in 0..2 {
+            let (x, y) = l.unrotate((wx, wy));
+            assert_eq!(
+                turned.pixel(wx as u32, wy as u32),
+                face.pixel(x as u32, y as u32)
+            );
+        }
+    }
+}

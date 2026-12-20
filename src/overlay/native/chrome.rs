@@ -234,7 +234,7 @@ impl Chrome {
             return Some(Rect {
                 x: 0,
                 y: 0,
-                ..layout.bounds
+                ..layout.window()
             });
         }
         self.visible.then_some(layout.orb)
@@ -325,7 +325,7 @@ impl Chrome {
             companion::CompanionGeometry::docked(layout.host, options.anchor, layout.scale, 0.)
                 .sprite_bounds
         } else {
-            layout.bounds
+            layout.window()
         };
         self.view = Some(self.panel.render(
             &model,

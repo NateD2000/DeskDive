@@ -417,7 +417,7 @@ impl Canvas {
         // Only shortcut badges are positioned relative to the HUD. Moving the
         // companion cannot dirty a stationary pointer or a pinned target.
         let dock = if cues.shortcut.is_some() {
-            layout.bounds
+            layout.window()
         } else {
             layout.host
         };
@@ -427,7 +427,7 @@ impl Canvas {
             [None, None]
         } else {
             [
-                (!chrome.compact).then_some((layout.bounds, layout.radius())),
+                (!chrome.compact).then_some((layout.window(), layout.radius())),
                 chrome.view.as_ref().map(|v| (v.bounds, v.radius_px)),
             ]
         };
