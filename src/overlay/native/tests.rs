@@ -2497,3 +2497,16 @@ fn dragging_the_pill_body_docks_it_upright_on_a_side_edge() {
     assert!(l.bounds.height > l.bounds.width);
     assert_eq!(hud.chrome.input(l).unwrap().width, l.bounds.width);
 }
+
+#[test]
+fn dictated_text_submits_without_enter() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![UiInput::Dictated("open notes".into())];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::SubmitCommand("open notes".into())
+    );
+}
