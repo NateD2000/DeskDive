@@ -903,6 +903,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
         command => cli.command = command,
     }
+    if let Some(Command::Trust(action)) = &cli.command {
+        let (config_path, app) = management_app_config(&cli)?;
+        return Ok(deskdive::trust_advice::run(action, &config_path, &app).await?);
+    }
     if let Some(Command::Doctor { auth, all_routes }) = cli.command {
         let app = cli_app_config(&cli)?;
         let hud = cli.hud_options(&app);
