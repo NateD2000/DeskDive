@@ -21,6 +21,7 @@ pub mod telemetry;
 pub mod tray;
 pub mod trust_advice;
 pub mod tui;
+pub mod uia;
 #[rustfmt::skip]
 pub mod ui_copy;
 #[cfg(all(test, target_os = "linux"))]

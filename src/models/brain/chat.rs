@@ -181,6 +181,16 @@ impl Codec for Protocol {
         Ok(())
     }
 
+    fn attach_text(&self, turn: &mut Vec<Value>, text: String) -> Result<(), ModelError> {
+        // Fork (B1): only the Messages path; the others keep screenshots alone.
+        if matches!(self, Self::Anthropic { .. })
+            && let Some(blocks) = turn.last_mut().and_then(|m| m["content"].as_array_mut())
+        {
+            blocks.push(json!({"type":"text","text":text}));
+        }
+        Ok(())
+    }
+
     fn prune_images(&self, messages: &mut [Value]) {
         const OMITTED: &str = "[prior screenshot omitted]";
         for message in messages {
