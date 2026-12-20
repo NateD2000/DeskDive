@@ -240,6 +240,8 @@ impl Codec for Protocol {
         }
         let path = match self {
             Self::Anthropic { thinking_budget } => {
+                // Fork: the Messages path had no system prompt; share the Responses one.
+                payload["system"] = json!(super::responses::instructions(cfg.motor));
                 return anthropic::request(
                     &cfg.transport,
                     payload,
