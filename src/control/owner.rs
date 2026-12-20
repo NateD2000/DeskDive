@@ -1372,6 +1372,11 @@ impl Owner {
             self.active_step = Step::new(&update, approval.is_some());
         }
         let mut work = self.work_for(&reply);
+        if self.config.step_timeline
+            && let Some(step) = &mut self.active_step
+        {
+            step.before = work.last.as_ref().map(|obs| obs.frame.clone());
+        }
         let instant = self.instant_turn;
         // The next review capture can also measure a local key/text action.
         // Always refresh immediately when this input could trigger the halt.

@@ -903,6 +903,33 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
         command => cli.command = command,
     }
+    if let Some(Command::Timeline { session, no_open }) = &cli.command {
+        use deskdive::telemetry::timeline;
+        let root = timeline::root().ok_or("Home directory unavailable")?;
+        let session = match session {
+            Some(id) => uuid::Uuid::parse_str(id)?,
+            None => timeline::latest(&root)
+                .ok_or("No timeline yet. Set control.step_timeline = true and run a task.")?,
+        };
+        let dir = root.join(session.to_string());
+        let config_root = default_config_dir().ok_or("Home directory unavailable")?;
+        let records = JsonlLedger::new(config_root.join("telemetry"))?.history_records(30)?;
+        std::fs::create_dir_all(&dir)?;
+        let page = dir.join("index.html");
+        std::fs::write(&page, timeline::render(session, &dir, &records))?;
+        println!("{}", page.display());
+        if !no_open {
+            #[cfg(windows)]
+            let opener = "explorer";
+            #[cfg(target_os = "macos")]
+            let opener = "open";
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let opener = "xdg-open";
+            // explorer returns 1 even when it opened the page.
+            let _ = std::process::Command::new(opener).arg(&page).status();
+        }
+        return Ok(());
+    }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;
         return Ok(deskdive::trust_advice::run(action, &config_path, &app).await?);
