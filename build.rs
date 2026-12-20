@@ -1,4 +1,11 @@
 fn main() {
+    // Fork: app icon for Explorer, the taskbar and shortcuts.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/deskdive.ico");
+        embed_resource::compile("assets/deskdive.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let file = "src/desktop/macos/screenshot.m";
         println!("cargo:rerun-if-changed={file}");
