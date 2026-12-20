@@ -902,8 +902,22 @@ impl Renderer {
                 }
             }
         } else {
-            let (x, y) = (21. * s, layout.status.height as f32 / 2.);
+            let mid = |r: Rect| {
+                (
+                    r.x as f32 + r.width as f32 / 2.,
+                    r.y as f32 + r.height as f32 / 2.,
+                )
+            };
+            // Fork: a tall side-docked pill centers icons on their own rows.
+            let (x, y) = if layout.vertical {
+                mid(layout.orb)
+            } else {
+                (21. * s, layout.status.height as f32 / 2.)
+            };
             let center = p.height() as f32 / 2.;
+            let row_y = |r: Rect| {
+                if layout.vertical { mid(r).1 } else { center }
+            };
             let segment = |p: &mut Pixmap, a, b, color, width| {
                 if let Some(path) = line_path(a, b) {
                     stroke(p, &path, color, width * s);
@@ -953,7 +967,8 @@ impl Renderer {
                         p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
                     }
                 } else {
-                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
+                    let cy = row_y(r);
+                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., cy);
                 }
             }
             let key = match state {
@@ -1006,7 +1021,7 @@ impl Renderer {
                     }
                     if let Some(r) = layout.resume {
                         let cx = r.x as f32 + r.width as f32 / 2.;
-                        let y = center;
+                        let y = row_y(r);
                         let mut triangle = PathBuilder::new();
                         triangle.move_to(cx - 4. * s, y - 6. * s);
                         triangle.line_to(cx + 6. * s, y);
@@ -1068,7 +1083,11 @@ impl Renderer {
                     c.text(key),
                     s,
                     Weight::SEMIBOLD,
-                    Align::Left,
+                    if layout.vertical {
+                        Align::Center
+                    } else {
+                        Align::Left
+                    },
                 );
             }
         }

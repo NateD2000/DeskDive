@@ -416,6 +416,7 @@ impl PillLayout {
             .ceil() as u32;
         let stop_w = stop_w.max(68);
         let mut preferred_right = None;
+        let mut longest_label = 72;
         if trusted {
             l.trusted_card(state, presentation, fonts, px(stop_w));
         } else {
@@ -451,6 +452,7 @@ impl PillLayout {
                 .max()
                 .unwrap()
                 .max(72);
+            longest_label = longest;
             let available = (host.width as f32 / s).floor() as u32;
             let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
             let reserved = if stopped {
@@ -508,7 +510,10 @@ impl PillLayout {
         if let Some(dock) = options.dock.filter(|_| options.movable && !trusted) {
             l.vertical =
                 *state != PillState::Editing && matches!(dock.edge, Edge::Left | Edge::Right);
-            let (ww, wh) = if l.vertical { (h, w) } else { (w, h) };
+            if l.vertical {
+                l.stack(longest_label, stop_w);
+            }
+            let (ww, wh) = (l.bounds.width, l.bounds.height);
             let margin = options.top_offset;
             let place = |start: i32, span: u32, size: u32| {
                 let free = span.saturating_sub(size) as i64;
@@ -527,9 +532,8 @@ impl PillLayout {
                 Edge::Left => (near(host.x, host.width, ww), place(host.y, host.height, wh)),
                 Edge::Right => (far(host.x, host.width, ww), place(host.y, host.height, wh)),
             };
-            // The unrotated face shares the window's center; see window().
-            l.bounds.x = wx + (ww / 2) as i32 - (w / 2) as i32;
-            l.bounds.y = wy + (wh / 2) as i32 - (h / 2) as i32;
+            l.bounds.x = wx;
+            l.bounds.y = wy;
         }
         if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
@@ -551,27 +555,35 @@ impl PillLayout {
         l
     }
 
-    /// The on-screen window: the face, turned when docked on a side edge.
+    /// The on-screen window. The face is never turned.
     pub(super) fn window(&self) -> Rect {
-        let b = self.bounds;
-        if !self.vertical {
-            return b;
-        }
-        Rect {
-            x: b.x + (b.width / 2) as i32 - (b.height / 2) as i32,
-            y: b.y + (b.height / 2) as i32 - (b.width / 2) as i32,
-            width: b.height,
-            height: b.width,
-        }
+        self.bounds
     }
 
-    /// A window-local pixel as a face-local pixel (inverse of the clockwise turn).
-    pub(super) fn unrotate(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        if self.vertical {
-            (y, self.bounds.height as i32 - 1 - x)
-        } else {
-            (x, y)
+    /// A window-local pixel as a face-local pixel (the same, now nothing turns).
+    pub(super) fn unrotate(&self, at: (i32, i32)) -> (i32, i32) {
+        at
+    }
+
+    /// Fork: a pill docked on a side edge stands tall, with its text and
+    /// icons level: orb, status, action, Stop, top to bottom.
+    fn stack(&mut self, label: u32, stop_w: u32) {
+        let px = |n: u32| (self.scale * n as f32).round() as u32;
+        let w = (label + 12).max(stop_w + 12);
+        let row = |y: u32, width: u32| rect(px((w - width) / 2), px(y), px(width), px(32));
+        self.orb = row(6, 32);
+        self.status = rect(px(6), px(42), px(w - 12), px(36));
+        let mut y = 82;
+        for r in [&mut self.editor, &mut self.resume].into_iter().flatten() {
+            *r = row(y, 32);
+            y += 38;
         }
+        if let Some(r) = &mut self.stop {
+            *r = row(y, stop_w);
+            y += 38;
+        }
+        self.bounds.width = px(w);
+        self.bounds.height = px(y);
     }
 
     /// Grow into the usable space to the left of Stop. Translate the local
@@ -993,7 +1005,10 @@ mod tests {
             let l = docked(edge, along, PillState::Ready);
             let (face, window) = (l.bounds, l.window());
             assert!(l.vertical);
-            assert_eq!((window.width, window.height), (face.height, face.width));
+            assert_eq!(window, face);
+            assert!(face.height > face.width, "stands tall: {face:?}");
+            let stop = l.stop.unwrap();
+            assert!(l.orb.y < l.status.y && l.status.y < stop.y);
             assert!(
                 intersection(window, host) == Some(window),
                 "{edge:?} {window:?}"
@@ -1004,11 +1019,6 @@ mod tests {
                 1000 - window.x - window.width as i32
             };
             assert_eq!(side, DEFAULT_TOP_OFFSET as i32);
-            // Window corners map onto the face's corners.
-            let h = face.height as i32;
-            let w = face.width as i32;
-            assert_eq!(l.unrotate((0, 0)), (0, h - 1));
-            assert_eq!(l.unrotate((h - 1, w - 1)), (w - 1, 0));
         }
         let bottom = docked(Edge::Bottom, 0.5, PillState::Ready);
         assert!(!bottom.vertical);
