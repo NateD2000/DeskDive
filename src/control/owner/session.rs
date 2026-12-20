@@ -407,6 +407,8 @@ impl Owner {
             self.dry_run_steps.clear();
             self.active_step = None;
             self.turn_id += 1;
+            // Fork: each new command starts back on the default brain model.
+            crate::escalation::set(None);
             self.turn_outcome = CommandOutcome::Completed;
             self.verify_budget = work::VerifyBudget::default();
         }
@@ -587,6 +589,25 @@ impl Owner {
             confirmed: step.confirmed,
             dry_run,
         });
+        let failures = turn
+            .steps
+            .iter()
+            .filter(|s| {
+                use crate::telemetry::history::HistoryDisposition as D;
+                matches!(s.disposition, D::Failed | D::Blocked)
+            })
+            .count();
+        self.escalate_if(crate::escalation::should_escalate(failures, false));
+    }
+
+    /// Fork: move the rest of this task to the configured stronger model.
+    pub(super) fn escalate_if(&self, due: bool) {
+        if due
+            && crate::escalation::model().is_none()
+            && let Some(model) = &self.config.escalate_model
+        {
+            crate::escalation::set(Some(model.clone()));
+        }
     }
 
     pub(super) fn finalize_active_step(&mut self, result: &Result<ResultMsg, ControlError>) {

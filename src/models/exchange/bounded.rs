@@ -337,7 +337,14 @@ impl<C: Codec> Client<C> {
         turn: &[Value],
         events: &Events<BrainEvent>,
     ) -> Result<Assistant, AttemptError> {
-        let cfg = &self.config;
+        let escalated;
+        let mut cfg = &self.config;
+        if let Some(route) = cfg.billing.route().and_then(super::usage::escalated) {
+            let mut swapped = self.config.clone();
+            swapped.model = route.model;
+            escalated = swapped;
+            cfg = &escalated;
+        }
         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks);
         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
             tools::allow_finish_on_success(&mut tools);
