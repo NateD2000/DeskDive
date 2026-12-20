@@ -256,7 +256,7 @@ impl Owner {
                 if !on_display(&pin, &after.monitors) {
                     return Ok(Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into()));
                 }
-                let gate = gate::recheck(&before, &after);
+                let gate = gate::recheck(&before, &after, &pin);
                 if gate == Gate::Allow {
                     work.wait(work.overlay.present_hud(scene, context)).await?;
                 }
