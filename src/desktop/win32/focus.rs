@@ -127,6 +127,11 @@ fn parse_hwnd_id(id: &str) -> Option<usize> {
     (value != 0).then_some(value)
 }
 
+/// Fork: executable name ("Code.exe") of a window id from `WindowInfo::id`.
+pub(crate) fn process_of(id: &str) -> Option<String> {
+    window_process_name(parse_hwnd_id(id)? as HWND)
+}
+
 fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
     let hwnd = raw as HWND;
     if cancelled.load(Ordering::Acquire) {

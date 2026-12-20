@@ -358,3 +358,5 @@ impl Driver for Win32Desktop {
         focus::focus_window_by_id(id).await
     }
 }
+
+pub(crate) use focus::process_of;

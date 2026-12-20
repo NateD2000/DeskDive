@@ -129,14 +129,20 @@ fn keyboard_only(update: &Update) -> bool {
 pub(super) fn app_mode(
     rules: &std::collections::BTreeMap<String, ExecutionMode>,
     window: Option<&crate::desktop::WindowInfo>,
+    process: Option<&str>,
 ) -> Option<ExecutionMode> {
     let window = window?;
     let app = window.app.as_deref().unwrap_or_default();
+    // Keys may name the program with or without ".exe": "Code" or "Code.exe".
+    let process = process.unwrap_or_default();
+    let program = process.strip_suffix(".exe").unwrap_or(process);
     let title = window.title.to_lowercase();
     rules
         .iter()
         .filter(|(key, mode)| {
             key.eq_ignore_ascii_case(app)
+                || (!program.is_empty()
+                    && (key.eq_ignore_ascii_case(process) || key.eq_ignore_ascii_case(program)))
                 || (**mode > ExecutionMode::Standard && title.contains(&key.to_lowercase()))
         })
         .map(|(_, mode)| *mode)
@@ -194,7 +200,8 @@ impl SafetyAdmission {
         let mode = if self.app_trust.is_empty() {
             mode
         } else {
-            match app_mode(&self.app_trust, window.as_ref()) {
+            let process = window.as_ref().and_then(crate::desktop::window_process);
+            match app_mode(&self.app_trust, window.as_ref(), process.as_deref()) {
                 // Pointer input can land outside the focused window, so only
                 // keyboard input is relaxed by the focused app.
                 Some(app) if app < mode && !keyboard_only(update) => mode,
@@ -284,7 +291,15 @@ mod tests {
             ("Notepad".to_string(), ExecutionMode::Standard),
             ("Chase".to_string(), ExecutionMode::StepConfirm),
         ]);
-        let mode = |app, title| app_mode(&rules, Some(&window(app, title)));
+        let mode = |app, title| app_mode(&rules, Some(&window(app, title)), None);
+        // Program names match too, with or without ".exe".
+        let code = BTreeMap::from([("Code".to_string(), ExecutionMode::Standard)]);
+        let w = window("Chrome_WidgetWin_1", "main.rs - VS Code");
+        assert_eq!(
+            app_mode(&code, Some(&w), Some("Code.exe")),
+            Some(ExecutionMode::Standard)
+        );
+        assert_eq!(app_mode(&code, Some(&w), Some("chrome.exe")), None);
         assert_eq!(mode("notepad", "Untitled"), Some(ExecutionMode::Standard));
         // A page titled "Notepad" can't relax the browser.
         assert_eq!(mode("Chrome_WidgetWin_1", "Notepad"), None);
@@ -297,7 +312,7 @@ mod tests {
             mode("Notepad", "Chase notes"),
             Some(ExecutionMode::StepConfirm)
         );
-        assert_eq!(app_mode(&rules, None), None);
+        assert_eq!(app_mode(&rules, None, None), None);
     }
 
     #[test]

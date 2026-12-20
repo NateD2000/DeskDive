@@ -402,3 +402,14 @@ pub enum DesktopError {
     #[error("Desktop operation failed: {0}")]
     Backend(String),
 }
+
+/// Fork: the program behind a focused window, when the platform can tell.
+pub fn window_process(window: &WindowInfo) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    return win32::process_of(&window.id);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        None
+    }
+}
