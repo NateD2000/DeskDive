@@ -142,10 +142,17 @@ fn listen_for_dictation(pill: HWND) {
     }
 }
 
-fn paste_into(hwnd: HWND) {
+fn paste_into(hwnd: HWND, dictated: bool) {
     if let Some(text) = clipboard_text(hwnd) {
-        let line = text.replace(['\r', '\n'], " ");
-        emit(UiInput::Text(line.trim().to_owned()));
+        let line = text.replace(['\r', '\n'], " ").trim().to_owned();
+        // Dictation sends straight away; DESKDIVE_DICTATION_SEND=0 waits for Enter.
+        emit(
+            if dictated && std::env::var("DESKDIVE_DICTATION_SEND").as_deref() != Ok("0") {
+                UiInput::Dictated(line)
+            } else {
+                UiInput::Text(line)
+            },
+        );
     }
 }
 
@@ -254,9 +261,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
         // Ctrl+V: dictation tools such as Quick Write leave their text on the clipboard.
         WM_CHAR if wp == 0x16 && !is_own_input() && unsafe { GetFocus() } == hwnd => {
-            paste_into(hwnd)
+            paste_into(hwnd, false)
         }
-        WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => paste_into(hwnd),
+        WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => paste_into(hwnd, true),
         WM_HOTKEY if pill => emit(UiInput::Hotkey),
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));

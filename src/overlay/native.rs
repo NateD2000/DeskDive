@@ -71,6 +71,8 @@ pub(super) enum UiInput {
     CardScroll(i32),
     TogglePanel,
     Text(String),
+    /// Fork: text a dictation tool dropped into the open pill; sent at once.
+    Dictated(String),
     Backspace,
     Enter,
     Escape,
@@ -1674,6 +1676,14 @@ impl<S: Surfaces> Hud<S> {
                 _ if self.desired_editing && !self.focused_editing => {}
                 UiInput::Text(s) if self.desired_editing => {
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
+                    repaint = true;
+                }
+                UiInput::Dictated(s) if self.desired_editing => {
+                    self.command.extend(s.chars().filter(|c| !c.is_control()));
+                    if !self.command.trim().is_empty() {
+                        let command = self.finish_edit()?;
+                        self.emit(OverlayEvent::SubmitCommand(command))?;
+                    }
                     repaint = true;
                 }
                 UiInput::Backspace if self.desired_editing => {
