@@ -18,6 +18,7 @@ pub mod recording;
 pub mod session;
 pub mod telemetry;
 pub mod tray;
+pub mod trust_advice;
 pub mod tui;
 #[rustfmt::skip]
 pub mod ui_copy;

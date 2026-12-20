@@ -215,6 +215,9 @@ pub struct ControlSettings {
     /// Fork: pause and hand control back before typing into sign-in, payment
     /// or verification windows.
     pub sensitive_handback: bool,
+    /// Fork: note apps with no app_trust rule so `deskdive trust suggest` can
+    /// research them and propose a level.
+    pub trust_advice: bool,
 }
 
 impl Default for ControlSettings {
@@ -236,6 +239,7 @@ impl Default for ControlSettings {
             speech_eot: None,
             app_trust: BTreeMap::new(),
             sensitive_handback: true,
+            trust_advice: false,
         }
     }
 }

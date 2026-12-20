@@ -383,9 +383,58 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
     Ok(updated)
 }
 
+/// Fork: set one `[control.app_trust]` entry, keeping comments and other keys.
+pub fn save_app_trust(
+    path: &Path,
+    app: &str,
+    mode: crate::control::ExecutionMode,
+) -> io::Result<AppConfig> {
+    let _guard = credentials::lock(path)?;
+    let source = fs::read_to_string(path)?;
+    let mut doc = source
+        .parse::<DocumentMut>()
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    let control = doc
+        .entry("control")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let trust = control
+        .entry("app_trust")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let name = serde_json::to_value(mode)?;
+    trust.insert(
+        app,
+        Item::Value(Value::from(name.as_str().unwrap_or_default())),
+    );
+    let output = doc.to_string();
+    let updated = AppConfig::from_toml_str(&output)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    credentials::replace(path, output.as_bytes())?;
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_trust_save_keeps_comments_and_rejects_bad_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deskdive.toml");
+        fs::write(
+            &path,
+            "version = 1\n[routing]\n[control.app_trust]\n# money\nChase = \"step_confirm\"\n",
+        )
+        .unwrap();
+        let cfg = save_app_trust(&path, "slack", crate::control::ExecutionMode::Standard).unwrap();
+        assert_eq!(cfg.control.app_trust.len(), 2);
+        assert!(fs::read_to_string(&path).unwrap().contains("# money"));
+        assert!(save_app_trust(&path, "x", crate::control::ExecutionMode::DryRun).is_err());
+        assert!(!fs::read_to_string(&path).unwrap().contains("dry_run"));
+    }
 
     #[test]
     fn model_edits_preserve_comments_update_bindings_and_reject_legacy() {

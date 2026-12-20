@@ -82,6 +82,9 @@ pub enum Command {
     /// Manage the private credentials file.
     #[command(subcommand)]
     Credential(CredentialCommand),
+    /// Review AI trust suggestions for apps with no app_trust rule.
+    #[command(subcommand)]
+    Trust(TrustCommand),
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -316,6 +319,22 @@ pub enum MemoryCommand {
         editor: Option<String>,
     },
     Reload,
+}
+#[derive(Subcommand)]
+pub enum TrustCommand {
+    /// List apps DeskDive used that have no trust rule yet.
+    Pending,
+    /// Research each unlisted app with Claude and propose a trust level.
+    Suggest,
+    /// Add an app to [control.app_trust] with the suggested or given level.
+    Accept {
+        app: Option<String>,
+        /// standard or step_confirm. Defaults to the suggestion.
+        mode: Option<String>,
+        /// Accept every saved suggestion.
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
+    },
 }
 #[derive(Subcommand)]
 pub enum SessionCommand {

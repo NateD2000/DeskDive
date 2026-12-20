@@ -1334,6 +1334,7 @@ impl Owner {
                 || self.client_observation.is_some(),
             app_trust: self.config.app_trust.clone(),
             sensitive_handback: self.config.sensitive_handback,
+            trust_advice: self.config.trust_advice,
         };
         let mut work = self.work_for(&reply);
         self.job = Some(Box::pin(async move {

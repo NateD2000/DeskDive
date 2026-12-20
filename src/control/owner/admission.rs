@@ -67,6 +67,7 @@ pub(super) struct SafetyAdmission {
     pub visual_context: bool,
     pub app_trust: std::sync::Arc<std::collections::BTreeMap<String, ExecutionMode>>,
     pub sensitive_handback: bool,
+    pub trust_advice: bool,
 }
 
 pub(super) const HANDBACK: &str = "This looks like a sign-in, payment or verification \
@@ -206,7 +207,14 @@ impl SafetyAdmission {
                 // keyboard input is relaxed by the focused app.
                 Some(app) if app < mode && !keyboard_only(update) => mode,
                 Some(app) => app,
-                None => mode,
+                None => {
+                    if self.trust_advice
+                        && let Some(process) = process.as_deref()
+                    {
+                        crate::trust_advice::note_unlisted(process);
+                    }
+                    mode
+                }
             }
         };
         let floor = if mode == ExecutionMode::StepConfirm {

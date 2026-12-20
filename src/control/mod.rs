@@ -409,6 +409,7 @@ pub struct ControlConfig {
     pub capture: CaptureRequest,
     pub app_trust: Arc<std::collections::BTreeMap<String, ExecutionMode>>,
     pub sensitive_handback: bool,
+    pub trust_advice: bool,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -453,6 +454,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             },
             app_trust: Arc::new(settings.app_trust.clone()),
             sensitive_handback: settings.sensitive_handback,
+            trust_advice: settings.trust_advice,
         }
     }
 }
