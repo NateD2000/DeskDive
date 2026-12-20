@@ -590,8 +590,17 @@ mod tests {
             vkCode: u32::from(VK_ESCAPE),
             ..Default::default()
         };
-        for flags in [0, 0, LLKHF_UP | LLKHF_INJECTED, 0, LLKHF_UP, 0] {
+        // Fork: DeskDive's own marker, not the injected flag, marks a synthetic release.
+        for (flags, extra) in [
+            (0, 0),
+            (0, 0),
+            (LLKHF_UP, MARKER),
+            (0, 0),
+            (LLKHF_UP, 0),
+            (0, 0),
+        ] {
             event.flags = flags;
+            event.dwExtraInfo = extra;
             watch.on_key(&event);
         }
         let taps = std::iter::from_fn(|| rx.try_recv().ok())
