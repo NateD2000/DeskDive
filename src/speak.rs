@@ -5,9 +5,9 @@
 // setting if latency, overlapping replies or daemon-attached sessions matter.
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
-use deskdive::control::SessionEvent;
+use deskdive::control::{SessionEvent, SessionState};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 // The reply arrives on stdin and the key through the inherited environment,
@@ -56,11 +56,23 @@ pub fn enabled() -> bool {
 pub fn spawn(mut events: Receiver<SessionEvent>) {
     tokio::spawn(async move {
         let mut reply = String::new();
+        let mut speaking: Option<Child> = None;
         loop {
             match events.recv().await {
                 Ok(SessionEvent::Text(delta)) => reply.push_str(&delta),
-                // Any state change or error ends the streamed reply.
-                Ok(_) => say(&std::mem::take(&mut reply)),
+                // Barge-in: opening the pill or speaking a new command cuts Elise off.
+                Ok(SessionEvent::State(SessionState::Editing | SessionState::Listening)) => {
+                    reply.clear();
+                    hush(&mut speaking);
+                }
+                // Any other state change or error ends the streamed reply.
+                Ok(_) => {
+                    let text = std::mem::take(&mut reply);
+                    if !text.trim().is_empty() {
+                        hush(&mut speaking);
+                        speaking = say(&text);
+                    }
+                }
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => break,
             }
@@ -68,10 +80,14 @@ pub fn spawn(mut events: Receiver<SessionEvent>) {
     });
 }
 
-fn say(text: &str) {
-    if text.trim().is_empty() {
-        return;
+fn hush(speaking: &mut Option<Child>) {
+    if let Some(mut child) = speaking.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+}
+
+fn say(text: &str) -> Option<Child> {
     let child = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .stdin(Stdio::piped())
@@ -79,9 +95,9 @@ fn say(text: &str) {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-    if let Ok(mut child) = child
-        && let Some(mut stdin) = child.stdin.take()
-    {
+    let mut child = child.ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
+    Some(child)
 }
