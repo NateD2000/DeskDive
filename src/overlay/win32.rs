@@ -121,25 +121,70 @@ fn clipboard_text(owner: HWND) -> Option<String> {
         text.filter(|t: &String| !t.trim().is_empty())
     }
 }
-/// Fork: Ctrl+Alt+D opens the pill for a command (DESKDIVE_HOTKEY=0 turns it
-/// off), and text a dictation tool leaves on the clipboard while the pill is
-/// open is typed in. Failures (hotkey taken) leave the pill as it was.
+/// Fork: a hotkey (Ctrl+Alt+K, or DESKDIVE_HOTKEY such as "Ctrl+Shift+D";
+/// "0" turns it off) opens the pill for a command, and text a dictation tool
+/// leaves on the clipboard while the pill is open is typed in. Failures
+/// (hotkey taken) leave the pill as it was.
 fn listen_for_dictation(pill: HWND) {
     use windows_sys::Win32::{
         System::DataExchange::AddClipboardFormatListener,
-        UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey},
+        UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey},
     };
+    let spec = std::env::var("DESKDIVE_HOTKEY").unwrap_or_else(|_| "Ctrl+Alt+K".into());
     unsafe {
-        if std::env::var("DESKDIVE_HOTKEY").as_deref() != Ok("0") {
-            RegisterHotKey(
-                pill,
-                1,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(b'D'),
-            );
+        if let Some((mods, key)) = hotkey(&spec) {
+            RegisterHotKey(pill, 1, mods | MOD_NOREPEAT, key);
         }
         AddClipboardFormatListener(pill);
     }
+}
+
+/// "Ctrl+Alt+K" to RegisterHotKey modifiers and virtual key. Letters, digits
+/// and Space only; anything else (including "0") means no hotkey.
+fn hotkey(spec: &str) -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    };
+    let mut parts: Vec<String> = spec
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .collect();
+    let key = parts.pop()?;
+    let key = match key.as_str() {
+        "space" => 0x20,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            u32::from(k.as_bytes()[0].to_ascii_uppercase())
+        }
+        _ => return None,
+    };
+    let mut mods = 0;
+    for p in parts {
+        mods |= match p.as_str() {
+            "ctrl" | "control" => MOD_CONTROL,
+            "alt" => MOD_ALT,
+            "shift" => MOD_SHIFT,
+            "win" => MOD_WIN,
+            _ => return None,
+        };
+    }
+    (mods != 0).then_some((mods, key))
+}
+
+#[cfg(test)]
+#[test]
+fn hotkey_specs_parse() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+    assert_eq!(
+        hotkey("Ctrl+Alt+K"),
+        Some((MOD_CONTROL | MOD_ALT, u32::from(b'K')))
+    );
+    assert_eq!(
+        hotkey("shift + ctrl + space"),
+        Some((MOD_SHIFT | MOD_CONTROL, 0x20))
+    );
+    assert_eq!(hotkey("0"), None);
+    assert_eq!(hotkey("K"), None);
+    assert_eq!(hotkey("Ctrl+Hyper+K"), None);
 }
 
 fn paste_into(hwnd: HWND, dictated: bool) {
