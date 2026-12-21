@@ -680,6 +680,8 @@ pub enum ReviewAction {
     FocusWindow,
     /// Fork: a direct file action, by its English label.
     File(&'static str),
+    /// Fork: a whole plan; the target lists its steps.
+    Plan,
     Block {
         steps: usize,
     },
@@ -737,6 +739,7 @@ impl ReviewDetails {
             ReviewAction::OpenUrl => "Open URL".into(),
             ReviewAction::FocusWindow => "Focus window".into(),
             ReviewAction::File(label) => (*label).into(),
+            ReviewAction::Plan => "Approve plan".into(),
             ReviewAction::Block { steps } => format!("Action block ({steps} steps)"),
         }
     }

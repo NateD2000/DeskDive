@@ -51,6 +51,9 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
     Allow,
+    /// Fork: allowed although the session confirms every step, because the user
+    /// approved it in a plan or set this app to standard.
+    Waived,
     Plan(crate::control::ResolvedAction),
     Review {
         review_id: u64,
@@ -64,6 +67,8 @@ pub enum AdmissionDecision {
 pub(super) struct SafetyAdmission {
     pub review_id: u64,
     pub repeated: bool,
+    /// The next step of a plan the user already confirmed.
+    pub planned: bool,
     pub visual_context: bool,
     pub app_trust: std::sync::Arc<std::collections::BTreeMap<String, ExecutionMode>>,
     pub sensitive_handback: bool,
@@ -180,6 +185,12 @@ impl SafetyAdmission {
         {
             return Ok(AdmissionDecision::Block(reason));
         }
+        if let Update::SemanticAction { intent, target, .. } = update
+            && crate::control::plan::is_plan(intent)
+            && let Err(reason) = crate::control::plan::parse(target)
+        {
+            return Ok(AdmissionDecision::Block(reason));
+        }
         if mode == ExecutionMode::DryRun {
             let frame = work.before().await?;
             let action = match update {
@@ -205,11 +216,15 @@ impl SafetyAdmission {
         if self.sensitive_handback && sensitive_typing(update, window.as_ref()) {
             return Ok(AdmissionDecision::HandBack(HANDBACK.into()));
         }
+        let mut planned = self.planned;
         let mode = if self.app_trust.is_empty() {
             mode
         } else {
             let process = window.as_ref().and_then(crate::desktop::window_process);
-            match app_mode(&self.app_trust, window.as_ref(), process.as_deref()) {
+            let rule = app_mode(&self.app_trust, window.as_ref(), process.as_deref());
+            // An app set to confirm every step keeps doing so.
+            planned &= rule != Some(ExecutionMode::StepConfirm);
+            match rule {
                 // Pointer input can land outside the focused window, so only
                 // keyboard input is relaxed by the focused app.
                 Some(app) if app < mode && !keyboard_only(update) => mode,
@@ -224,13 +239,21 @@ impl SafetyAdmission {
                 }
             }
         };
-        let floor = if mode == ExecutionMode::StepConfirm {
+        let floor = if mode == ExecutionMode::StepConfirm && !planned {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
         } else {
             gate::requires_review(update)
         };
+        let allowed = if work.ctx.execution_mode == ExecutionMode::StepConfirm {
+            AdmissionDecision::Waived
+        } else {
+            AdmissionDecision::Allow
+        };
+        if planned && !floor {
+            return Ok(allowed);
+        }
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             let (editable, frame) = match update {
@@ -258,7 +281,7 @@ impl SafetyAdmission {
                 .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
                 .await
             {
-                Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
+                Ok(RiskEscalation::Allow) => return Ok(allowed),
                 Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
                 Err(ModelError::Transport(reason)) => {
                     tracing::warn!(%reason, "Risk advice unavailable, requesting review");

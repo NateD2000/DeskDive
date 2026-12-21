@@ -23,6 +23,7 @@ pub(super) struct Work {
     pub motor: Arc<dyn Motor>,
     pub decider: Arc<dyn Decider>,
     pub decider_calls_saved: u64,
+    pub waived: bool,
     pub continuous: bool,
     pub marker: Option<OverlayShape>,
     pub location: Option<Location>,
@@ -288,6 +289,14 @@ impl Work {
             },
             Update::Ready(Action::Text(text)) => ResolvedStep::Text(text.clone()),
             Update::SemanticAction { intent, target, .. } => {
+                if plan::is_plan(intent) {
+                    let steps = plan::parse(target).map_err(ControlError::InvalidRequest)?;
+                    return Ok(ResolvedAction {
+                        observation_id: frame.observation_id,
+                        bounds: frame.bounds,
+                        step: ResolvedStep::Plan(steps),
+                    });
+                }
                 if files::label(intent).is_some() {
                     let step = files::plan(intent, target).map_err(ControlError::InvalidRequest)?;
                     return Ok(ResolvedAction {
@@ -484,7 +493,7 @@ impl Work {
             ));
         }
         if gate::acts_on_desktop(&update) {
-            let permitted = if pin.is_some() {
+            let permitted = if pin.is_some() || self.waived {
                 ExecutionMode::StepConfirm
             } else {
                 ExecutionMode::Standard
@@ -522,6 +531,15 @@ impl Work {
                 target,
                 expected_effect,
             } => {
+                if plan::is_plan(&intent) {
+                    return Ok(ResultMsg::Verified(Evidence {
+                        observation_id: id,
+                        verdict: Verdict::Confirmed {
+                            reason: "Plan approved. Run exactly these steps in order.".into(),
+                        },
+                        elapsed: started_at.elapsed(),
+                    }));
+                }
                 if files::label(&intent).is_some() {
                     let step = match files::plan(&intent, &target) {
                         Ok(step) => step,

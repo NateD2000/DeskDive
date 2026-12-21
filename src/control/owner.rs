@@ -119,6 +119,7 @@ pub(super) struct Owner {
     block: Option<block::BlockRun>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
+    plan: Option<super::plan::Approved>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
@@ -229,6 +230,7 @@ impl Owner {
             block: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
+            plan: None,
             active_command: None,
             hud_command: None,
             hud_seq: Arc::default(),
@@ -916,8 +918,12 @@ impl Owner {
                     let _ = reply.send(result);
                 }
             }
-            Completion::Admitted(reply, update, result) => match result {
+            Completion::Admitted(mut reply, update, result) => match result {
                 Ok(AdmissionDecision::Allow) => self.execute(update, reply, None),
+                Ok(AdmissionDecision::Waived) => {
+                    reply.waived = true;
+                    self.execute(update, reply, None);
+                }
                 Ok(AdmissionDecision::Plan(action)) => {
                     let work = self.work_for(&reply);
                     let frame = work.last.as_ref().expect("plan needs a source frame");
@@ -1105,6 +1111,7 @@ impl Owner {
             motor: self.models.motor.clone(),
             decider: self.models.decider.clone(),
             decider_calls_saved: 0,
+            waived: false,
             continuous: self.models.capabilities.continuous_motor,
             marker: None,
             location: None,
@@ -1340,7 +1347,21 @@ impl Owner {
         }
         ControlValidation::normalize(&mut update);
         self.active_command = reply.active_tool();
+        // Outside clients share one identity, so an approval could not tell them apart.
+        let own = reply.caller.is_none();
+        if !own
+            && matches!(&update, Update::SemanticAction { intent, .. } if super::plan::is_plan(intent))
+        {
+            let reason = "Plans work only for commands given to DeskDive itself";
+            self.finish_step(reply, None, Ok(ResultMsg::Failed(reason.into())));
+            return;
+        }
+        let planned = own && self.plan.as_mut().is_some_and(|plan| plan.take(&update));
+        if !planned && !super::plan::passive(&update) {
+            self.plan = None;
+        }
         let admission = admission::SafetyAdmission {
+            planned,
             review_id: self.status.next_seq - 1,
             repeated: reply.tool.is_some()
                 && gate::acts_on_desktop(&update)
@@ -1388,6 +1409,7 @@ impl Owner {
             self.active_step = Step::new(&update, approval.is_some());
         }
         let mut work = self.work_for(&reply);
+        work.waived = reply.waived;
         if self.config.step_timeline
             && let Some(step) = &mut self.active_step
         {

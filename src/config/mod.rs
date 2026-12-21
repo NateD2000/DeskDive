@@ -233,6 +233,9 @@ pub struct ControlSettings {
     /// Fork: let the model move, copy and make folders directly inside the home
     /// folder. Moves and copies always ask for Confirm.
     pub direct_files: bool,
+    /// Fork: let the model ask for one Confirm for a short plan. Sending, deleting,
+    /// paying and anything else on the mandatory list still asks each time.
+    pub plan_preview: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -267,6 +270,7 @@ impl Default for ControlSettings {
             cost_meter: false,
             audit_trail: false,
             direct_files: false,
+            plan_preview: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }
