@@ -54,8 +54,7 @@ struct Pending {
     face: Option<FaceKind>,
     tracking: HWND,
     high_surrogate: Option<u16>,
-    /// Fork: a hotkey voice session: when it began, and the last dictated character.
-    voice: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    voice: Option<Voice>,
 }
 
 impl Pending {
@@ -86,6 +85,7 @@ thread_local! {
 // exports the name only under the separate Controls feature.
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WAKE: u32 = WM_APP + 1;
+const COPILOT_UP: u32 = WM_APP + 2;
 
 fn emit(input: UiInput) {
     PENDING.with_borrow_mut(|s| s.inputs.push(input));
@@ -164,11 +164,18 @@ unsafe extern "system" fn copilot_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRE
     };
     let key = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
     if code >= 0 && key.vkCode == u32::from(VK_F23) && key.flags & LLKHF_INJECTED == 0 {
-        if wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM {
-            // Without another key between Win down and up, Start would open.
-            mask_win_key();
+        static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let down = wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM;
+        // Holding the key repeats it; only the first press counts.
+        if DOWN.swap(down, std::sync::atomic::Ordering::Relaxed) != down {
             let pill = PILL.load(std::sync::atomic::Ordering::Relaxed) as HWND;
-            unsafe { PostMessageW(pill, WM_HOTKEY, 1, 0) };
+            if down {
+                // Without another key between Win down and up, Start would open.
+                mask_win_key();
+                unsafe { PostMessageW(pill, WM_HOTKEY, 1, 0) };
+            } else {
+                unsafe { PostMessageW(pill, COPILOT_UP, 0, 0) };
+            }
         }
         return 1;
     }
@@ -230,11 +237,57 @@ fn hotkey_specs_parse() {
 const VOICE_START: usize = 7;
 const VOICE_TICK: usize = 8;
 
-/// Fork: after the hotkey opens the pill, start Windows voice typing (Win+H)
-/// into it and send the command once the words stop. DESKDIVE_VOICE_TYPING=0
-/// leaves the pill open for typing instead.
-// shortcut: "done talking" is 2 s without a new character, not the voice
-// typing panel closing; watch that panel if commands get cut off mid-pause.
+/// Fork: one hotkey voice session.
+struct Voice {
+    began: Instant,
+    /// Right Shift is held down for Claude's Quick Write.
+    holding: bool,
+    /// When the text last changed.
+    last: Option<Instant>,
+    /// Text a dictation tool left on the clipboard without pasting it.
+    clip: Option<String>,
+    quick: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum VoiceStep {
+    Wait,
+    Release,
+    Send,
+    Drop,
+}
+
+impl Voice {
+    fn step(&self, now: Instant, focused: bool) -> VoiceStep {
+        let quiet = Duration::from_secs(if self.quick { 1 } else { 2 });
+        let expired = now - self.began >= Duration::from_secs(60);
+        if self.holding {
+            // Finished text means the tool stopped listening, whoever held the key.
+            let done = self.last.is_some_and(|t| now - t >= Duration::from_secs(3));
+            return if expired || done || !focused {
+                VoiceStep::Release
+            } else {
+                VoiceStep::Wait
+            };
+        }
+        if focused && self.last.is_some_and(|t| now - t >= quiet) {
+            VoiceStep::Send
+        } else if expired || !focused {
+            VoiceStep::Drop
+        } else {
+            VoiceStep::Wait
+        }
+    }
+}
+
+/// Fork: after the hotkey opens the pill, dictate into it and send the command
+/// once the words stop. Claude's Quick Write listens while Right Shift is held,
+/// so DeskDive holds it: until the Copilot key is let go, or after a tap until
+/// the next tap. DESKDIVE_VOICE_TYPING=windows uses Windows voice typing
+/// (Win+H) instead, and 0 leaves the pill open for typing.
+// shortcut: "done" is a pause in new text, and Right Shift is Quick Write's
+// default key; add a setting if either stops matching. If DeskDive is killed
+// mid-hold, tapping Right Shift once frees it.
 fn start_voice(hwnd: HWND) {
     if std::env::var("DESKDIVE_VOICE_TYPING").as_deref() == Ok("0") {
         return;
@@ -244,33 +297,139 @@ fn start_voice(hwnd: HWND) {
 }
 
 fn voice_timer(hwnd: HWND, id: usize) {
-    use std::time::{Duration, Instant};
     let now = Instant::now();
     let focused = unsafe { GetFocus() } == hwnd;
     if id == VOICE_START {
         unsafe { KillTimer(hwnd, VOICE_START) };
         if focused {
-            press_win_h();
-            PENDING.with_borrow_mut(|s| s.voice = Some((now, None)));
+            let quick = std::env::var("DESKDIVE_VOICE_TYPING").as_deref() != Ok("windows");
+            PENDING.with_borrow_mut(|s| {
+                s.voice = Some(Voice {
+                    began: now,
+                    holding: quick,
+                    last: None,
+                    clip: None,
+                    quick,
+                })
+            });
+            if quick {
+                press_quick_write();
+            } else {
+                press_win_h();
+            }
             unsafe { SetTimer(hwnd, VOICE_TICK, 250, None) };
         }
         return;
     }
-    let send = PENDING.with_borrow_mut(|s| {
-        let (began, last) = s.voice?;
-        let quiet = last.is_some_and(|t| now - t >= Duration::from_secs(2));
-        let over = !focused || now - began >= Duration::from_secs(60);
-        (quiet || over).then(|| {
-            s.voice = None;
-            quiet && focused
-        })
-    });
-    if let Some(send) = send {
-        unsafe { KillTimer(hwnd, VOICE_TICK) };
-        if send {
-            emit(UiInput::Enter);
+    let step = PENDING.with_borrow(|s| s.voice.as_ref().map(|v| v.step(now, focused)));
+    match step {
+        Some(VoiceStep::Wait) => {}
+        Some(VoiceStep::Release) => {
+            release_quick_write();
+        }
+        Some(VoiceStep::Send | VoiceStep::Drop) | None => {
+            unsafe { KillTimer(hwnd, VOICE_TICK) };
+            let voice = PENDING.with_borrow_mut(|s| s.voice.take());
+            if step == Some(VoiceStep::Send) {
+                if let Some(text) = voice.and_then(|v| v.clip) {
+                    emit(UiInput::Text(text));
+                }
+                emit(UiInput::Enter);
+            }
         }
     }
+}
+
+/// New text reached the pill directly, so a clipboard copy of it is not needed.
+fn voice_text() {
+    PENDING.with_borrow_mut(|s| {
+        if let Some(v) = &mut s.voice {
+            v.last = Some(Instant::now());
+            v.clip = None;
+        }
+    });
+}
+
+/// During Quick Write, keep the first clipboard text in case no paste follows.
+/// Later changes are the tool putting the old clipboard back.
+fn voice_clip(text: Option<String>) -> bool {
+    PENDING.with_borrow_mut(|s| {
+        let Some(v) = s.voice.as_mut().filter(|v| v.quick) else {
+            return false;
+        };
+        if v.last.is_none() && text.is_some() {
+            v.last = Some(Instant::now());
+            v.clip = text;
+        }
+        true
+    })
+}
+
+fn press_quick_write() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_LWIN, VK_RSHIFT};
+    // The Copilot key holds Win and Left Shift down too; Quick Write needs
+    // Right Shift alone.
+    send_keys(&[(VK_LSHIFT, true), (VK_LWIN, true), (VK_RSHIFT, false)]);
+}
+
+/// Lets go of Right Shift. False when it was not being held.
+fn release_quick_write() -> bool {
+    let held = PENDING.with_borrow_mut(|s| {
+        s.voice
+            .as_mut()
+            .is_some_and(|v| std::mem::replace(&mut v.holding, false))
+    });
+    if held {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RSHIFT;
+        send_keys(&[(VK_RSHIFT, true)]);
+    }
+    held
+}
+
+/// A held Copilot key is push-to-talk; a quick tap leaves Quick Write listening
+/// until the next tap.
+fn copilot_released() {
+    let talked = PENDING.with_borrow(|s| {
+        s.voice
+            .as_ref()
+            .is_some_and(|v| v.began.elapsed() >= Duration::from_millis(300))
+    });
+    if talked {
+        release_quick_write();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn voice_sessions_always_let_go_and_send_only_finished_text() {
+    let now = Instant::now() + Duration::from_secs(100);
+    let ago = |secs| now - Duration::from_secs(secs);
+    let voice = |began, holding, last| Voice {
+        began: ago(began),
+        holding,
+        last,
+        clip: None,
+        quick: true,
+    };
+    assert_eq!(voice(5, true, None).step(now, true), VoiceStep::Wait);
+    assert_eq!(voice(5, true, None).step(now, false), VoiceStep::Release);
+    assert_eq!(voice(60, true, None).step(now, true), VoiceStep::Release);
+    assert_eq!(
+        voice(9, true, Some(ago(3))).step(now, true),
+        VoiceStep::Release
+    );
+    assert_eq!(voice(5, false, None).step(now, true), VoiceStep::Wait);
+    assert_eq!(voice(5, false, Some(now)).step(now, true), VoiceStep::Wait);
+    assert_eq!(
+        voice(5, false, Some(ago(1))).step(now, true),
+        VoiceStep::Send
+    );
+    // Never send into a pill the user has left.
+    assert_eq!(
+        voice(5, false, Some(ago(1))).step(now, false),
+        VoiceStep::Drop
+    );
+    assert_eq!(voice(60, false, None).step(now, true), VoiceStep::Drop);
 }
 
 fn press_win_h() {
@@ -278,10 +437,10 @@ fn press_win_h() {
     let h = u16::from(b'H');
     send_keys(&[(VK_LWIN, false), (h, false), (h, true), (VK_LWIN, true)]);
 }
-
 fn send_keys(keys: &[(u16, bool)]) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+        MapVirtualKeyW, SendInput,
     };
     let inputs: Vec<INPUT> = keys
         .iter()
@@ -290,7 +449,8 @@ fn send_keys(keys: &[(u16, bool)]) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    // Some listeners tell Right Shift apart by scan code.
+                    wScan: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16,
                     dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
@@ -425,21 +585,26 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
         // Ctrl+V: dictation tools such as Quick Write leave their text on the clipboard.
         WM_CHAR if wp == 0x16 && !is_own_input() && unsafe { GetFocus() } == hwnd => {
+            voice_text();
             paste_into(hwnd, false)
         }
-        WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => paste_into(hwnd, true),
-        WM_HOTKEY if pill => {
-            emit(UiInput::Hotkey);
-            start_voice(hwnd);
+        WM_CLIPBOARDUPDATE if pill && unsafe { GetFocus() } == hwnd => {
+            let text = clipboard_text(hwnd).map(|t| t.replace(['\r', '\n'], " "));
+            if !voice_clip(text) {
+                paste_into(hwnd, true)
+            }
         }
+        WM_HOTKEY if pill => {
+            if !release_quick_write() {
+                emit(UiInput::Hotkey);
+                start_voice(hwnd);
+            }
+        }
+        COPILOT_UP if pill => copilot_released(),
         WM_TIMER if pill && (wp == VOICE_START || wp == VOICE_TICK) => voice_timer(hwnd, wp),
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
-            PENDING.with_borrow_mut(|state| {
-                if let Some((_, last)) = &mut state.voice {
-                    *last = Some(std::time::Instant::now());
-                }
-                state.character(wp as u16)
-            });
+            voice_text();
+            PENDING.with_borrow_mut(|state| state.character(wp as u16));
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Redraw));
