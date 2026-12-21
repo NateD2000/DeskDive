@@ -42,7 +42,10 @@ enum Completion {
         Result<BrainInput, ControlError>,
     ),
     Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
-    Proposed(Destination, Result<ResolvedAction, ControlError>),
+    Proposed(
+        Destination,
+        Result<(ResolvedAction, Option<crate::remote::phone::Ask>), ControlError>,
+    ),
     Rechecked(ReviewApproval, Result<Gate, ControlError>),
     Submitted(
         Destination,
@@ -150,6 +153,10 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+    /// Fork: the phone's answer to the review on screen.
+    phone_wait: Option<BoxFuture<'static, crate::remote::phone::Answer>>,
+    /// Fork: shown on the phone with the next review.
+    phone_note: Option<&'static str>,
 }
 
 impl Owner {
@@ -261,6 +268,8 @@ impl Owner {
             dry_run_steps: Vec::new(),
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
+            phone_wait: None,
+            phone_note: None,
         }
     }
 
@@ -499,6 +508,10 @@ impl Owner {
                         }
                     };
                     let _ = reply.send(result);
+                }
+                answer = async { self.phone_wait.as_mut().unwrap().await }, if self.phone_wait.is_some() => {
+                    self.phone_wait = None;
+                    self.phone_answered(answer).await;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
             }
@@ -1002,10 +1015,21 @@ impl Owner {
                 Err(error) => self.finish_step(reply, None, Err(error)),
             },
             Completion::Proposed(reply, result) => {
-                let result = result.map(|pin| {
+                let result = result.map(|(pin, ask)| {
                     // Both the trusted presentation and its HUD update have returned.
                     let pending = self.pending.as_mut().expect("active proposal");
-                    pending.prompt.deadline = Instant::now() + self.config.review_timeout;
+                    let timeout = match (&self.runtime.phone, ask) {
+                        (Some(phone), Some(ask)) => {
+                            crate::audit::record(
+                                "phone_asked",
+                                serde_json::json!({"review": ask.review_id}),
+                            );
+                            self.phone_wait = Some(phone.ask(ask));
+                            phone.window
+                        }
+                        _ => self.config.review_timeout,
+                    };
+                    pending.prompt.deadline = Instant::now() + timeout;
                     pending.pin = Some(pin);
                 });
                 if let Err(error) = &result {

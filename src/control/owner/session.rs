@@ -268,6 +268,8 @@ impl Owner {
             }
         }
         self.pending = None;
+        // Dropping it withdraws the request from the phone.
+        self.phone_wait = None;
         self.status.observation_id = None;
         self.last = None;
         self.client_observation = None;

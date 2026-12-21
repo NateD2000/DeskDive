@@ -113,6 +113,9 @@ pub enum Command {
     /// Run a task you taught. Every step still follows your Confirm rules.
     #[command(subcommand)]
     Recipe(RecipeCommand),
+    /// Approve some actions from your phone. Needs [remote_approval].
+    #[command(subcommand)]
+    Remote(RemoteCommand),
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -377,6 +380,18 @@ pub enum TeachCommand {
     /// Delete a saved recording.
     Discard { id: uuid::Uuid },
 }
+#[derive(Subcommand)]
+pub enum RemoteCommand {
+    /// Pair your phone: scan a code, then click Allow on this screen.
+    Enroll,
+    /// Unpair the phone. It can no longer approve anything.
+    Revoke,
+    /// Say whether a phone is paired and phone approval is on.
+    Status,
+    /// Print the relay token, only into a pipe: deskdive remote token | npx wrangler secret put DEVICE_TOKEN
+    Token,
+}
+
 #[derive(Subcommand)]
 pub enum RecipeCommand {
     /// Do the task in the running DeskDive. Asks here for any missing blank.
