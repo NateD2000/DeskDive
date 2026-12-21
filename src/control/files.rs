@@ -120,6 +120,20 @@ fn new_path(home: &Path, text: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// How long ago an existing file inside the home folder last changed.
+pub(super) fn age(target: &str) -> Result<Option<std::time::Duration>, String> {
+    let home = std::env::home_dir().ok_or("Home folder unavailable")?;
+    let home = home.canonicalize().map_err(|e| e.to_string())?;
+    let path = checked(target)?;
+    let path = path.canonicalize().map_err(|_| "The file does not exist")?;
+    inside(&home, &path)?;
+    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("That is not a file".into());
+    }
+    Ok(meta.modified().ok().and_then(|at| at.elapsed().ok()))
+}
+
 /// Settings, keys and folders whose files run by themselves are off limits.
 fn inside(home: &Path, path: &Path) -> Result<(), String> {
     let rest = path

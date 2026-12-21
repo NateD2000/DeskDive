@@ -492,6 +492,25 @@ impl Work {
                 None,
             ));
         }
+        if let Some(target) = success::target(&update) {
+            let started_at = Instant::now();
+            let check = match success::parse(target) {
+                Ok(check) => check,
+                Err(reason) => return Ok(ResultMsg::Failed(reason)),
+            };
+            return Ok(match self.check(&check).await? {
+                Ok(reason) => ResultMsg::Verified(Evidence {
+                    observation_id: self
+                        .last
+                        .as_ref()
+                        .map(|o| o.observation_id)
+                        .unwrap_or_default(),
+                    verdict: Verdict::Confirmed { reason },
+                    elapsed: started_at.elapsed(),
+                }),
+                Err(reason) => ResultMsg::Failed(format!("Check failed: {reason}")),
+            });
+        }
         if gate::acts_on_desktop(&update) {
             let permitted = if pin.is_some() || self.waived {
                 ExecutionMode::StepConfirm

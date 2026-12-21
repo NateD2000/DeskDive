@@ -716,6 +716,7 @@ impl Step {
             Update::Ready(Action::Text(_)) => A::Text,
             Update::Ready(Action::Wait(_)) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
+            _ if crate::control::success::target(update).is_some() => A::Inspect,
             Update::SemanticAction { intent, .. }
                 if crate::control::files::label(intent).is_some() =>
             {
