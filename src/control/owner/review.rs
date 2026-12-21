@@ -97,6 +97,7 @@ fn audit_label(action: &crate::overlay::ReviewAction) -> &'static str {
         A::OpenUrl => "open_url",
         A::FocusWindow => "focus",
         A::File(_) => "file",
+        A::Plan => "plan",
         A::Block { .. } => "block",
     }
 }
@@ -328,6 +329,9 @@ impl Owner {
                     && Instant::now() < pending.prompt.deadline =>
             {
                 self.status.state = Running;
+                if let ResolvedStep::Plan(steps) = &pin.step {
+                    self.plan = Some(crate::control::plan::Approved::new(steps.clone()));
+                }
                 self.execute(pending.update, reply, Some((approval, pin)));
                 return;
             }

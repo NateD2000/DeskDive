@@ -352,6 +352,7 @@ pub(super) fn requires_review(update: &Update) -> bool {
         } => {
             // A page could talk the model into a move or copy; a folder is harmless.
             matches!(super::files::label(intent), Some("Move file" | "Copy file"))
+                || super::plan::is_plan(intent)
                 || destructive(intent)
                 || shell(intent)
                 || shell(target)
@@ -476,6 +477,17 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
             target,
             expected_effect,
         } => {
+            if super::plan::is_plan(intent)
+                && let Ok(steps) = super::plan::parse(target)
+            {
+                return std::sync::Arc::new(ReviewDetails {
+                    action: ReviewAction::Plan,
+                    target: Some(super::plan::card(&steps)),
+                    application: None,
+                    display: None,
+                    effect: None,
+                });
+            }
             if let Some(label) = super::files::label(intent) {
                 return std::sync::Arc::new(ReviewDetails {
                     action: ReviewAction::File(label),

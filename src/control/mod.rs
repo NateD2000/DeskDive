@@ -18,6 +18,7 @@ mod instant;
 mod motion;
 mod native;
 mod owner;
+pub mod plan;
 pub mod validation;
 mod work;
 
@@ -249,6 +250,7 @@ pub enum ResolvedStep {
     OpenUrl(String),
     FocusWindow(String),
     File(files::FileStep),
+    Plan(Vec<String>),
 }
 
 impl ResolvedAction {

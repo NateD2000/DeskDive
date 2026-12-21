@@ -194,6 +194,7 @@ impl Owner {
     pub(super) fn clear_turn(&mut self) {
         self.partial(String::new());
         self.repeats.reset();
+        self.plan = None;
         self.progress = gate::ProgressGuard::default();
         self.cancel_work();
         self.audio_queue.clear();
@@ -412,6 +413,7 @@ impl Owner {
             });
             self.dry_run_steps.clear();
             self.active_step = None;
+            self.plan = None;
             self.turn_id += 1;
             // Fork: each new command starts back on the default brain model.
             crate::escalation::set(None);

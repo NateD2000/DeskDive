@@ -33,6 +33,8 @@ pub(super) struct Destination {
     pub grant: Option<GrantLease>,
     pub command_reply: Option<Reply<()>>,
     pub queued: Duration,
+    /// Admission waived the per-step Confirm for this one step.
+    pub waived: bool,
 }
 
 impl Destination {
@@ -44,6 +46,7 @@ impl Destination {
             grant: None,
             command_reply: None,
             queued: Duration::ZERO,
+            waived: false,
         }
     }
 
