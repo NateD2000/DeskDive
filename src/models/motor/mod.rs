@@ -78,6 +78,9 @@ struct Grounder(Option<Arc<grounding::Client>>);
 #[serde(deny_unknown_fields)]
 struct ExplicitBounds {
     bounds: Rect,
+    /// Fork: the control's name, so a "Delete" found by position still asks.
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn explicit_bounds(query: &str) -> Option<Rect> {
@@ -88,6 +91,17 @@ fn explicit_bounds(query: &str) -> Option<Rect> {
 
 pub(crate) fn is_explicit_query(query: &str) -> bool {
     explicit_bounds(query).is_some()
+}
+
+/// The query as a person should read it on a Confirm card.
+pub(crate) fn shown(query: &str) -> String {
+    match serde_json::from_str(query) {
+        Ok(ExplicitBounds {
+            bounds,
+            label: Some(label),
+        }) => format!("{label} at {}, {}", bounds.x, bounds.y),
+        _ => query.trim().to_owned(),
+    }
 }
 
 pub(crate) fn is_explicit(target: &Target) -> bool {

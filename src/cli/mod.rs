@@ -106,6 +106,9 @@ pub enum Command {
     /// Record a task by doing it once. Needs enabled = true under [teach].
     #[command(subcommand)]
     Teach(TeachCommand),
+    /// Run a task you taught. Every step still follows your Confirm rules.
+    #[command(subcommand)]
+    Recipe(RecipeCommand),
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -369,6 +372,22 @@ pub enum TeachCommand {
     },
     /// Delete a saved recording.
     Discard { id: uuid::Uuid },
+}
+#[derive(Subcommand)]
+pub enum RecipeCommand {
+    /// Do the task in the running DeskDive. Asks here for any missing blank.
+    Run {
+        name: String,
+        /// Fill a blank, such as --set vendor=Acme. Repeat for more.
+        #[arg(long = "set", value_name = "BLANK=VALUE")]
+        set: Vec<String>,
+    },
+    /// List saved recipes.
+    List,
+    /// Print the steps of a recipe.
+    Show { name: String },
+    /// Delete a recipe.
+    Delete { name: String },
 }
 #[derive(Subcommand)]
 pub enum TrustCommand {

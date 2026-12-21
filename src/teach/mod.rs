@@ -2,6 +2,7 @@
 //! what was typed. Only the owner starts it, a badge shows the whole time, and
 //! it stays on this computer. Later parts turn a trace into a recipe.
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
@@ -12,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    cli::TeachCommand,
+    cli::{RecipeCommand, TeachCommand},
     config::{AppConfig, EnvFileStore, looks_secret},
     telemetry::timeline,
     trust_advice::Claude,
@@ -21,6 +22,7 @@ use crate::{
 #[cfg(windows)]
 mod capture;
 pub mod recipe;
+pub mod replay;
 
 const TRACE: &str = "trace.jsonl";
 const DRAFT: &str = "draft.json";
@@ -368,16 +370,140 @@ fn accept(id: Uuid, dir: &Path, recipes: &Path, replace: bool) -> Result<(), Str
         json!({"state": "accept", "id": id, "recipe": name}),
     );
     println!("Saved the recipe {name}: {}", path.display());
+    println!("Run it with: deskdive recipe run {name}");
     Ok(())
 }
 
-pub async fn run(action: &TeachCommand, app: &AppConfig) -> Result<(), String> {
-    let root = root()?;
+fn audit(app: &AppConfig) {
     if app.control.audit_trail
         && let Some(path) = crate::audit::path()
     {
         crate::audit::enable(path);
     }
+}
+
+/// Where the recipe called `name` is, and its file name.
+fn recipe_file(recipes: &Path, name: &str) -> Result<(String, PathBuf), String> {
+    let name = recipe::file_name(name);
+    let path = recipes.join(format!("{name}.json"));
+    if name.is_empty() || !path.is_file() {
+        return Err("There is no recipe with that name. See deskdive recipe list".into());
+    }
+    Ok((name, path))
+}
+
+/// A value for every blank, from `--set` or `ask`, before anything runs.
+fn values(
+    recipe: &Recipe,
+    set: &[String],
+    mut ask: impl FnMut(&recipe::Param) -> Option<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    for pair in set {
+        let (name, value) = pair.split_once('=').ok_or("Write --set as blank=value")?;
+        if !recipe.params.iter().any(|p| p.name == name) {
+            return Err(format!("This recipe has no blank called {name}"));
+        }
+        if values.insert(name.into(), value.into()).is_some() {
+            return Err(format!("{name} is set twice"));
+        }
+    }
+    for param in &recipe.params {
+        if !values.contains_key(&param.name) {
+            let value = ask(param)
+                .ok_or_else(|| format!("{0} needs a value: --set {0}=...", param.name))?;
+            values.insert(param.name.clone(), value);
+        }
+        recipe::usable(&values[&param.name]).map_err(|e| format!("{}: {e}", param.name))?;
+    }
+    Ok(values)
+}
+
+fn ask_blank(param: &recipe::Param) -> Option<String> {
+    let stdin = io::stdin();
+    if !io::IsTerminal::is_terminal(&stdin) {
+        return None;
+    }
+    print!("{} (for example {}): ", param.name, param.example);
+    io::stdout().flush().ok()?;
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).ok()?;
+    Some(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+pub async fn recipes(action: &RecipeCommand, app: &AppConfig) -> Result<(), String> {
+    let recipes = root()?.with_file_name("recipes");
+    audit(app);
+    match action {
+        RecipeCommand::Run { name, set } => {
+            if !app.teach.enabled {
+                return Err("Teach is off. Set enabled = true under [teach] first.".into());
+            }
+            let (name, path) = recipe_file(&recipes, name)?;
+            replay(&name, &load_recipe(&path)?, set).await
+        }
+        RecipeCommand::List => {
+            let mut found: Vec<PathBuf> = fs::read_dir(&recipes)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|e| e == "json"))
+                .collect();
+            found.sort();
+            for path in found {
+                let file = path.file_stem().unwrap_or_default().to_string_lossy();
+                match load_recipe(&path) {
+                    Ok(recipe) => println!("{file}  {}", recipe.purpose),
+                    Err(error) => println!("{file}  Unusable: {error}"),
+                }
+            }
+            Ok(())
+        }
+        RecipeCommand::Show { name } => {
+            let (_, path) = recipe_file(&recipes, name)?;
+            println!("{}", load_recipe(&path)?.listing());
+            Ok(())
+        }
+        RecipeCommand::Delete { name } => {
+            let (name, path) = recipe_file(&recipes, name)?;
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+            crate::audit::record("teach", json!({"state": "delete_recipe", "recipe": name}));
+            println!("Deleted the recipe {name}.");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn replay(name: &str, recipe: &Recipe, set: &[String]) -> Result<(), String> {
+    use crate::{daemon::LocalIpcClient, host::IpcHost};
+    // Starting an app can take longer than the usual limit.
+    let client = LocalIpcClient::connect_default().with_timeout(std::time::Duration::from_secs(45));
+    let host = IpcHost::attach(std::sync::Arc::new(client))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("DeskDive is not running. Start it first.")?;
+    let values = values(recipe, set, ask_blank)?;
+    crate::audit::record("teach", json!({"state": "run", "recipe": name}));
+    let result = replay::run(&host, recipe, &values, &mut replay::Here).await;
+    crate::audit::record(
+        "teach",
+        json!({"state": "run_done", "recipe": name, "worked": result.is_ok()}),
+    );
+    println!("{}", result?);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn replay(_name: &str, _recipe: &Recipe, _set: &[String]) -> Result<(), String> {
+    let _ = (values, ask_blank);
+    Err("Recipes run on Windows only".into())
+}
+
+pub async fn run(action: &TeachCommand, app: &AppConfig) -> Result<(), String> {
+    let root = root()?;
+    audit(app);
     match action {
         TeachCommand::Start { name } => {
             if !app.teach.enabled {
@@ -485,6 +611,28 @@ mod tests {
         accept(id, dir.path(), &recipes, true).unwrap();
         fs::write(dir.path().join(DRAFT), "{\"version\": 1}").unwrap();
         assert!(accept(id, dir.path(), &recipes, true).is_err());
+    }
+
+    #[test]
+    fn every_blank_gets_one_usable_value_before_a_run() {
+        let param = |name: &str| recipe::Param {
+            name: name.into(),
+            kind: recipe::Kind::Text,
+            example: "x".into(),
+        };
+        let mut recipe = Recipe::new("My task".into(), Vec::new());
+        recipe.params = vec![param("vendor"), param("amount")];
+        let get = |set: &[&str], answer: Option<&str>| {
+            let set: Vec<String> = set.iter().map(|s| (*s).into()).collect();
+            values(&recipe, &set, |_| answer.map(Into::into))
+        };
+        let good = get(&["vendor=a=b"], Some("5")).unwrap();
+        assert_eq!((&*good["vendor"], &*good["amount"]), ("a=b", "5"));
+        assert!(get(&["vendor=a"], None).is_err());
+        for bad in ["vendor", "other=1", "vendor=", "vendor=a\nb"] {
+            assert!(get(&[bad], Some("5")).is_err(), "{bad:?}");
+        }
+        assert!(get(&["vendor=a", "vendor=b"], Some("5")).is_err());
     }
 
     fn typed(kind: &str, name: &str) -> Typed {

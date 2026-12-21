@@ -378,11 +378,11 @@ pub(super) fn summary(update: &Update) -> String {
         Update::Ready(Action::Click {
             target: Target::Query(label),
             ..
-        }) => format!("Click {label}"),
+        }) => format!("Click {}", crate::models::motor::shown(label)),
         Update::Ready(Action::Drag {
             to: Target::Query(label),
             ..
-        }) => format!("Drag to {label}"),
+        }) => format!("Drag to {}", crate::models::motor::shown(label)),
         Update::SemanticAction {
             expected_effect, ..
         } if destructive(expected_effect) => expected_effect.clone(),
@@ -395,7 +395,7 @@ pub(super) fn summary(update: &Update) -> String {
 pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewDetails> {
     use crate::overlay::{ReviewAction, ReviewDetails};
     let target_text = |t: &Target| match t {
-        Target::Query(q) => Some(q.trim().to_owned()).filter(|s| !s.is_empty()),
+        Target::Query(q) => Some(crate::models::motor::shown(q)).filter(|s| !s.is_empty()),
         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
     };
     let d = match update {
