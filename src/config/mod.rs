@@ -230,6 +230,10 @@ pub struct ControlSettings {
     /// Fork: log commands, model requests, approvals and actions to audit.log.
     /// `deskdive audit` checks it for changes.
     pub audit_trail: bool,
+    /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
+    /// Exact names, no wildcards. Empty means no limit. Loopback always works.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_allowlist: Vec<String>,
     /// Fork: after two failed steps or a confirmation, the rest of the task
     /// runs on this brain model (same provider), e.g. claude-opus-5-5.
     pub escalate_model: Option<String>,
@@ -259,6 +263,7 @@ impl Default for ControlSettings {
             turnover_brief: false,
             cost_meter: false,
             audit_trail: false,
+            network_allowlist: Vec::new(),
             escalate_model: None,
         }
     }
@@ -695,7 +700,9 @@ impl AppConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ModelError> {
         let source = fs::read_to_string(path)
             .map_err(|e| invalid(&format!("Cannot read configuration ({})", e.kind())))?;
-        Self::from_toml_str(&source)
+        let app = Self::from_toml_str(&source)?;
+        crate::net_allow::enable(&app.control.network_allowlist);
+        Ok(app)
     }
 
     pub fn from_toml_str(source: &str) -> Result<Self, ModelError> {
@@ -763,6 +770,16 @@ impl AppConfig {
             })
         {
             return Err(invalid("Invalid recording settings"));
+        }
+        if self
+            .control
+            .network_allowlist
+            .iter()
+            .any(|h| url::Host::parse(h).is_err())
+        {
+            return Err(invalid(
+                "network_allowlist takes host names such as api.anthropic.com",
+            ));
         }
         if let Some(eot) = &self.control.speech_eot {
             if eot.timeout_ms == Some(0)

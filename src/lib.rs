@@ -14,6 +14,7 @@ pub mod host;
 pub mod i18n;
 pub mod mcp;
 pub mod models;
+pub mod net_allow;
 pub mod overlay;
 pub mod recording;
 #[cfg(target_os = "linux")]

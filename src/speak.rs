@@ -88,7 +88,12 @@ fn hush(speaking: &mut Option<Child>) {
 }
 
 fn say(text: &str) -> Option<Child> {
-    let child = Command::new("powershell.exe")
+    let mut command = Command::new("powershell.exe");
+    // Without the key the script never connects and uses the Windows voice.
+    if !deskdive::net_allow::allowed("api.elevenlabs.io") {
+        command.env_remove("ELEVENLABS_API_KEY");
+    }
+    let child = command
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

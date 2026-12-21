@@ -192,6 +192,9 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
         return Err(Endpoint);
     }
     let host = url.host_str().ok_or(Endpoint)?.trim_matches(['[', ']']);
+    if !crate::net_allow::allowed(host) {
+        return Err(Endpoint);
+    }
     let port = url.port_or_known_default().ok_or(Endpoint)?;
     let addr = timeout(PROBE_TIMEOUT, lookup_host((host, port)))
         .await
