@@ -600,13 +600,19 @@ impl<C: Codec> Brain for Client<C> {
                     history.epoch.offer(&o, revision, &mut scene);
                     let bounds = o.bounds;
                     let vision = &client.config.vision;
+                    let frame = o.frame.clone();
+                    let window = o.active_window.as_ref().and_then(|w| w.bounds);
                     let image = media::jpeg(o.frame, vision.vision_max_edge).await?;
                     client
                         .codec
                         .attach_image(&mut turn, image, &vision.image_detail)?;
                     if crate::uia::enabled()
                         && let Ok(controls) = tokio::task::spawn_blocking(move || {
-                            crate::uia::foreground_controls(bounds)
+                            let mut controls = crate::uia::foreground_controls(bounds);
+                            if crate::ocr::needed(&controls) {
+                                controls.extend(crate::ocr::read(&frame, bounds, window));
+                            }
+                            controls
                         })
                         .await
                         && let Some(text) = crate::uia::describe(&controls)
