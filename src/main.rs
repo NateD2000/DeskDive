@@ -285,6 +285,9 @@ async fn launch(
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
+    if app.control.audit_trail {
+        deskdive::audit::enable(root.join("audit.log"));
+    }
     let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
@@ -929,6 +932,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             let _ = std::process::Command::new(opener).arg(&page).status();
         }
         return Ok(());
+    }
+    if let Some(Command::Audit { last }) = &cli.command {
+        let path = deskdive::audit::path().ok_or("Home directory unavailable")?;
+        return Ok(deskdive::audit::show(&path, *last)?);
     }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;

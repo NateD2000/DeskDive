@@ -227,6 +227,9 @@ pub struct ControlSettings {
     /// Fork: show the session's model spend in the quick panel. The cap is
     /// max_session_micro_usd (1000000 = $1).
     pub cost_meter: bool,
+    /// Fork: log commands, model requests, approvals and actions to audit.log.
+    /// `deskdive audit` checks it for changes.
+    pub audit_trail: bool,
     /// Fork: after two failed steps or a confirmation, the rest of the task
     /// runs on this brain model (same provider), e.g. claude-opus-5-5.
     pub escalate_model: Option<String>,
@@ -255,6 +258,7 @@ impl Default for ControlSettings {
             step_timeline: false,
             turnover_brief: false,
             cost_meter: false,
+            audit_trail: false,
             escalate_model: None,
         }
     }

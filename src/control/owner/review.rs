@@ -81,6 +81,25 @@ fn on_display(action: &ResolvedAction, monitors: &[crate::desktop::MonitorInfo])
     }
 }
 
+/// The kind of action only: a key chord or target could carry private text.
+fn audit_label(action: &crate::overlay::ReviewAction) -> &'static str {
+    use crate::overlay::ReviewAction as A;
+    match action {
+        A::Move => "move",
+        A::Click { .. } => "click",
+        A::Drag => "drag",
+        A::Scroll { .. } => "scroll",
+        A::Key { .. } => "key",
+        A::Text { .. } => "text",
+        A::Paste { .. } => "paste",
+        A::Wait { .. } => "wait",
+        A::LaunchApp => "launch",
+        A::OpenUrl => "open_url",
+        A::FocusWindow => "focus",
+        A::Block { .. } => "block",
+    }
+}
+
 impl Owner {
     pub(super) fn propose(&mut self, update: Update, mut reply: Destination, review_id: u64) {
         if !self.permits(&reply.origin) {
@@ -112,6 +131,11 @@ impl Owner {
             deadline: work.ctx.deadline,
             details: gate::details(&update),
         };
+        crate::audit::record(
+            "approval_requested",
+            serde_json::json!({"session": self.status.session_id, "review": review_id,
+                "action": audit_label(&prompt.details.action)}),
+        );
         self.pending = Some(Pending {
             prompt: prompt.clone(),
             update: update.clone(),
@@ -163,6 +187,12 @@ impl Owner {
         result: Result<ResultMsg, ControlError>,
     ) {
         self.finalize_active_step(&result);
+        crate::audit::record(
+            "approval_result",
+            serde_json::json!({"session": self.status.session_id,
+                "review": approval.review_id(),
+                "result": super::session::step_disposition(&result)}),
+        );
         let outcome_result = result.map_err(Arc::new);
         // The original submitter has already received its Nack. The brain and
         // instant command consume the same message as an unreviewed action.
@@ -231,6 +261,11 @@ impl Owner {
         let Some(pin) = pending.pin.clone() else {
             return;
         };
+        crate::audit::record(
+            "approval_given",
+            serde_json::json!({"session": self.status.session_id, "review": id,
+                "by": format!("{origin:?}")}),
+        );
         let baseline = (pin.observation_id, pin.bounds);
         let mut work = self.work();
         let mut scene = self.scene();

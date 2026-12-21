@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audit;
 pub mod bench;
 pub mod cli;
 pub mod config;

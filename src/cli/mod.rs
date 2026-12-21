@@ -91,6 +91,12 @@ pub enum Command {
         #[arg(long)]
         no_open: bool,
     },
+    /// Check the audit log for changes and print its newest entries. Needs
+    /// control.audit_trail = true.
+    Audit {
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+    },
     /// Review AI trust suggestions for apps with no app_trust rule.
     #[command(subcommand)]
     Trust(TrustCommand),
