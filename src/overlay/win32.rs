@@ -138,10 +138,114 @@ fn listen_for_dictation(pill: HWND) {
             RegisterHotKey(pill, 1, mods | MOD_NOREPEAT, key);
         }
         AddClipboardFormatListener(pill);
+        if std::env::var_os(OPEN_ON_START).is_some() {
+            SetTimer(pill, OPEN_TICK, 500, None);
+        }
     }
     copilot_key(pill);
 }
 
+/// Set for a DeskDive the closed-app listener starts, so its pill opens.
+const OPEN_ON_START: &str = "DESKDIVE_OPEN_ON_START";
+const OPEN_TICK: usize = 9;
+
+/// Asks for the pill until it has focus, because the session behind it may
+/// still be starting. Gives up after 10 seconds.
+fn open_on_start(hwnd: HWND) {
+    static TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let focused = unsafe { GetFocus() } == hwnd;
+    if focused || TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20 {
+        unsafe { KillTimer(hwnd, OPEN_TICK) };
+        if focused {
+            start_voice(hwnd);
+        }
+        return;
+    }
+    emit(UiInput::Hotkey);
+}
+
+/// Fork: `deskdive copilot-key`. Waits for the Copilot key while DeskDive is
+/// closed and starts it. It sees no other key: everything else passes through.
+pub fn run_copilot_listener() -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
+    };
+    // Safety: changing the environment is always thread-safe on Windows.
+    unsafe { std::env::set_var(OPEN_ON_START, "1") };
+    unsafe {
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(closed_hook), null_mut(), 0).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == COPILOT_UP {
+                start_deskdive();
+            }
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn closed_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Input::KeyboardAndMouse::VK_F23,
+            WindowsAndMessaging::{
+                CallNextHookEx, FindWindowW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostThreadMessageW,
+            },
+        },
+    };
+    let key = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
+    if code >= 0
+        && key.vkCode == u32::from(VK_F23)
+        && key.flags & LLKHF_INJECTED == 0
+        // An open DeskDive takes the key itself.
+        && unsafe { FindWindowW(CLASS, null()) }.is_null()
+    {
+        if wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM {
+            mask_win_key();
+        } else {
+            // On release, so a held key starts it once.
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), COPILOT_UP, 0, 0) };
+        }
+        return 1;
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wp, lp) }
+}
+
+/// The same as the Start menu shortcut: `deskdive run`, console minimized.
+fn start_deskdive() {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Its window takes a moment to appear; don't start a second one.
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        std::os::windows::ffi::OsStrExt::encode_wide(s)
+            .chain([0])
+            .collect()
+    };
+    let dir = exe.parent().map(|d| wide(d.as_os_str())).unwrap_or(vec![0]);
+    let exe = wide(exe.as_os_str());
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            exe.as_ptr(),
+            w!("run"),
+            dir.as_ptr(),
+            SW_SHOWMINNOACTIVE,
+        )
+    };
+}
 static PILL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Fork: the Copilot key (it sends Win+Shift+F23) opens the pill and starts
@@ -601,6 +705,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         COPILOT_UP if pill => copilot_released(),
+        WM_TIMER if pill && wp == OPEN_TICK => open_on_start(hwnd),
         WM_TIMER if pill && (wp == VOICE_START || wp == VOICE_TICK) => voice_timer(hwnd, wp),
         WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
             voice_text();
