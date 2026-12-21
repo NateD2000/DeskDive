@@ -70,10 +70,14 @@ pub fn foreground_controls(_screen: Rect) -> Vec<Control> {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_impl::Reader;
+
+#[cfg(windows)]
 mod windows_impl {
     use super::{Control, LIMIT, clean, normalize};
-    use crate::desktop::Rect;
+    use crate::{desktop::Rect, teach::Field};
     use windows::Win32::{
+        Foundation::POINT,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
@@ -98,6 +102,60 @@ mod windows_impl {
             UIA_DataItemControlTypeId => "item",
             _ => return None,
         })
+    }
+
+    /// Describes single controls for Teach. Stays on the thread that made it.
+    pub(crate) struct Reader(Option<IUIAutomation>);
+
+    impl Reader {
+        pub(crate) fn new() -> Option<Self> {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+                let automation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+                // Made before the check, so a failure still uninitializes.
+                let reader = Self(automation.ok());
+                reader.0.is_some().then_some(reader)
+            }
+        }
+
+        pub(crate) fn at(&self, x: i32, y: i32) -> Option<Field> {
+            let element = unsafe { self.0.as_ref()?.ElementFromPoint(POINT { x, y }) };
+            field(&element.ok()?).ok()
+        }
+
+        pub(crate) fn focused(&self) -> Option<Field> {
+            let element = unsafe { self.0.as_ref()?.GetFocusedElement() };
+            field(&element.ok()?).ok()
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.0 = None;
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn field(element: &IUIAutomationElement) -> windows::core::Result<Field> {
+        let text = |raw: &[u16]| {
+            clean(&String::from_utf16_lossy(raw)).filter(|t| !crate::config::looks_secret(t))
+        };
+        unsafe {
+            let id = element.CurrentControlType()?;
+            Ok(Field {
+                name: text(&element.CurrentName()?),
+                kind: match id {
+                    UIA_DocumentControlTypeId => Some("document"),
+                    UIA_SpinnerControlTypeId => Some("spinner"),
+                    _ => kind(id),
+                }
+                .map(Into::into),
+                id: text(&element.CurrentAutomationId()?),
+                class: text(&element.CurrentClassName()?),
+                password: element.CurrentIsPassword()?.as_bool(),
+            })
+        }
     }
 
     pub(super) fn controls(screen: Rect) -> windows::core::Result<Vec<Control>> {

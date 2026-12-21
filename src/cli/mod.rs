@@ -103,6 +103,9 @@ pub enum Command {
     /// Review AI trust suggestions for apps with no app_trust rule.
     #[command(subcommand)]
     Trust(TrustCommand),
+    /// Record a task by doing it once. Needs enabled = true under [teach].
+    #[command(subcommand)]
+    Teach(TeachCommand),
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -337,6 +340,17 @@ pub enum MemoryCommand {
         editor: Option<String>,
     },
     Reload,
+}
+#[derive(Subcommand)]
+pub enum TeachCommand {
+    /// Record your clicks and typing until you hold Esc for a second.
+    Start { name: Option<String> },
+    /// Finish the recording that is running.
+    Stop,
+    /// List saved recordings.
+    List,
+    /// Delete a saved recording.
+    Discard { id: uuid::Uuid },
 }
 #[derive(Subcommand)]
 pub enum TrustCommand {

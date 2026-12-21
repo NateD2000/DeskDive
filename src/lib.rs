@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod recording;
 #[cfg(target_os = "linux")]
 pub mod session;
+pub mod teach;
 pub mod telemetry;
 pub mod tray;
 pub mod trust_advice;

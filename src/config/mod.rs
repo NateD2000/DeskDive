@@ -94,6 +94,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub watch: WatchConfig,
     #[serde(default)]
+    pub teach: TeachConfig,
+    #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
 }
 
@@ -108,6 +110,7 @@ impl Default for AppConfig {
             memory: MemoryConfig::default(),
             recording: RecordingSettings::default(),
             watch: WatchConfig::default(),
+            teach: TeachConfig::default(),
             uplinks: BTreeMap::new(),
         }
     }
@@ -293,6 +296,25 @@ pub struct SpeechEotConfig {
     pub threshold: Option<f32>,
 }
 
+/// Fork: Teach records a task you show it. Off until switched on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeachConfig {
+    pub enabled: bool,
+    pub max_minutes: u64,
+    pub keep_traces: usize,
+}
+
+impl Default for TeachConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_minutes: 30,
+            keep_traces: 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
@@ -403,7 +425,7 @@ fn invalid(message: &str) -> ModelError {
     ModelError::Config(message.into())
 }
 
-fn looks_secret(value: &str) -> bool {
+pub(crate) fn looks_secret(value: &str) -> bool {
     value
         .split(|c: char| {
             c.is_whitespace()
@@ -698,6 +720,7 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "memory",
             "recording",
             "watch",
+            "teach",
             "uplinks",
         ]
         .iter()
@@ -942,7 +965,7 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 9)?;
+        let mut state = serializer.serialize_struct("AppConfig", 10)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
@@ -951,6 +974,7 @@ impl Serialize for AppConfig {
         state.serialize_field("memory", &self.memory)?;
         state.serialize_field("recording", &self.recording)?;
         state.serialize_field("watch", &self.watch)?;
+        state.serialize_field("teach", &self.teach)?;
         state.serialize_field("uplinks", &self.uplinks)?;
         state.end()
     }

@@ -139,7 +139,7 @@ impl Dib {
         )
     }
 
-    pub(super) fn capture(bounds: Rect) -> io::Result<RgbaImage> {
+    pub(crate) fn capture(bounds: Rect) -> io::Result<RgbaImage> {
         let _pixels = PhysicalPixels::enter()?;
         let dib = Self::new(bounds.width, bounds.height)?;
         let mut data = unsafe {

@@ -59,7 +59,7 @@ pub fn save_frames(
     });
 }
 
-fn write_jpeg(frame: &RgbaImage, path: &Path) -> io::Result<()> {
+pub(crate) fn write_jpeg(frame: &RgbaImage, path: &Path) -> io::Result<()> {
     let (w, h) = frame.dimensions();
     let scale = (f64::from(MAX_EDGE) / f64::from(w.max(h))).min(1.0);
     let small;
@@ -78,7 +78,7 @@ fn write_jpeg(frame: &RgbaImage, path: &Path) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-fn sessions(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+pub(crate) fn sessions(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
     let mut dirs: Vec<_> = fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -90,7 +90,7 @@ fn sessions(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
     dirs
 }
 
-fn prune(root: &Path, keep: usize) {
+pub(crate) fn prune(root: &Path, keep: usize) {
     for (_, dir) in sessions(root).into_iter().skip(keep) {
         let _ = fs::remove_dir_all(dir);
     }

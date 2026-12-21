@@ -72,6 +72,10 @@ pub(crate) fn is_own_input() -> bool {
     unsafe { GetMessageExtraInfo() as usize == MARKER }
 }
 
+pub(crate) fn is_own_marker(extra: usize) -> bool {
+    extra == MARKER
+}
+
 fn send(inputs: &[INPUT]) -> Result<(), DesktopError> {
     let sent = unsafe {
         SendInput(
