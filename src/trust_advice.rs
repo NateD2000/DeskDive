@@ -136,7 +136,7 @@ fn parse_mode(text: &str) -> Result<ExecutionMode, String> {
     }
 }
 
-struct Claude {
+pub(crate) struct Claude {
     client: reqwest::Client,
     url: String,
     key: String,
@@ -144,7 +144,14 @@ struct Claude {
 }
 
 impl Claude {
-    fn from_config(app: &AppConfig, store: &EnvFileStore) -> Result<Self, String> {
+    pub(crate) fn from_config(app: &AppConfig, store: &EnvFileStore) -> Result<Self, String> {
+        // Commands that skip the session start still follow its rules.
+        crate::net_allow::enable(&app.control.network_allowlist);
+        if app.control.audit_trail
+            && let Some(path) = crate::audit::path()
+        {
+            crate::audit::enable(path);
+        }
         let provider = app
             .providers
             .values()
@@ -188,21 +195,49 @@ impl Claude {
     }
 
     async fn advise(&self, name: &str) -> Result<Suggestion, String> {
+        let search = json!([{"type": "web_search_20260318", "name": "web_search", "max_uses": 3}]);
+        let reply = self
+            .ask(SYSTEM, format!("Program name: {name}"), Some(search))
+            .await?;
+        let Some(text) = reply else {
+            return Ok(Suggestion {
+                mode: ExecutionMode::StepConfirm,
+                reason: "Claude declined to research it, so confirm every step.".into(),
+            });
+        };
+        Ok(parse_advice(&text).unwrap_or(Suggestion {
+            mode: ExecutionMode::StepConfirm,
+            reason: "No clear answer, so confirm every step.".into(),
+        }))
+    }
+
+    /// One question. None means Claude declined to answer.
+    pub(crate) async fn ask(
+        &self,
+        system: &str,
+        question: String,
+        tools: Option<Value>,
+    ) -> Result<Option<String>, String> {
         let fallback = self.model.starts_with("claude-fable-5-")
             || self.model.starts_with("claude-opus-5")
             || self.model == "claude-sonnet-5-5";
-        let mut messages =
-            vec![json!({"role": "user", "content": format!("Program name: {name}")})];
+        let mut messages = vec![json!({"role": "user", "content": question})];
+        crate::audit::record(
+            "model_request",
+            json!({"provider": "anthropic", "model": self.model, "role": "Advice"}),
+        );
         // Server tools can pause a long turn; resend to let it finish.
         for _ in 0..3 {
             let mut body = json!({
                 "model": self.model,
                 "max_tokens": 16000,
-                "system": SYSTEM,
+                "system": system,
                 "output_config": {"effort": "medium"},
-                "tools": [{"type": "web_search_20260318", "name": "web_search", "max_uses": 3}],
                 "messages": messages,
             });
+            if let Some(tools) = &tools {
+                body["tools"] = tools.clone();
+            }
             let mut request = self
                 .client
                 .post(&self.url)
@@ -226,12 +261,7 @@ impl Claude {
                 return Err(format!("Claude returned {status}: {message}"));
             }
             match reply["stop_reason"].as_str() {
-                Some("refusal") => {
-                    return Ok(Suggestion {
-                        mode: ExecutionMode::StepConfirm,
-                        reason: "Claude declined to research it, so confirm every step.".into(),
-                    });
-                }
+                Some("refusal") => return Ok(None),
                 Some("pause_turn") => {
                     messages.push(json!({"role": "assistant", "content": reply["content"]}));
                     continue;
@@ -245,10 +275,7 @@ impl Claude {
                 .filter(|block| block["type"] == "text")
                 .filter_map(|block| block["text"].as_str())
                 .collect();
-            return Ok(parse_advice(&text).unwrap_or(Suggestion {
-                mode: ExecutionMode::StepConfirm,
-                reason: "No clear answer, so confirm every step.".into(),
-            }));
+            return Ok(Some(text));
         }
         Err("Claude did not finish".into())
     }

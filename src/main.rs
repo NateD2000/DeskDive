@@ -926,14 +926,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         std::fs::write(&page, timeline::render(session, &dir, &records))?;
         println!("{}", page.display());
         if !no_open {
-            #[cfg(windows)]
-            let opener = "explorer";
-            #[cfg(target_os = "macos")]
-            let opener = "open";
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let opener = "xdg-open";
-            // explorer returns 1 even when it opened the page.
-            let _ = std::process::Command::new(opener).arg(&page).status();
+            timeline::open_page(&page);
         }
         return Ok(());
     }
@@ -950,7 +943,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     }
     if let Some(Command::Teach(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
-        return Ok(deskdive::teach::run(action, &app)?);
+        return Ok(deskdive::teach::run(action, &app).await?);
     }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;

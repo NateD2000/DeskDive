@@ -59,6 +59,18 @@ pub fn save_frames(
     });
 }
 
+/// Opens a saved page in the default browser.
+pub fn open_page(page: &Path) {
+    #[cfg(windows)]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+    // explorer returns 1 even when it opened the page.
+    let _ = std::process::Command::new(opener).arg(page).status();
+}
+
 pub(crate) fn write_jpeg(frame: &RgbaImage, path: &Path) -> io::Result<()> {
     let (w, h) = frame.dimensions();
     let scale = (f64::from(MAX_EDGE) / f64::from(w.max(h))).min(1.0);
