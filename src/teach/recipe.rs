@@ -362,6 +362,34 @@ fn parts(template: &str) -> Result<Vec<Part>, String> {
     Ok(out)
 }
 
+/// `template` with its blanks filled in. Values are used as they are.
+pub fn fill(
+    template: &str,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    parts(template)?
+        .into_iter()
+        .map(|part| match part {
+            Part::Plain(text) => Ok(text),
+            Part::Blank(name) => values
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| format!("The blank {name} has no value")),
+        })
+        .collect()
+}
+
+/// One value for a blank. A line break would press Enter in most apps.
+pub fn usable(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().count() > 1000 {
+        return Err("A value needs 1 to 1000 characters".into());
+    }
+    if value.chars().any(char::is_control) {
+        return Err("A value can't contain line breaks or tabs".into());
+    }
+    Ok(())
+}
+
 fn template(parts: &[Part]) -> String {
     parts
         .iter()
@@ -567,6 +595,27 @@ impl Recipe {
         serde_json::json!({"recording": self.name, "steps": lines}).to_string()
     }
 
+    /// The recipe as plain text, for a terminal.
+    pub fn listing(&self) -> String {
+        let mut out = format!("{}\n", self.name);
+        if !self.purpose.is_empty() {
+            out.push_str(&format!("{}\n", self.purpose));
+        }
+        for p in &self.params {
+            out.push_str(&format!("Blank {}, for example {}\n", p.name, p.example));
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            let detail = match &step.act {
+                Act::Text(text) => format!("Type {text}"),
+                act => label(act),
+            };
+            out.push_str(&format!("{}. {}: {detail}\n", index + 1, step.label));
+        }
+        let check = self.check.as_deref().unwrap_or("none");
+        out.push_str(&format!("Success check: {check}"));
+        out
+    }
+
     /// The review page. Everything from the screen is escaped.
     pub fn page(&self, id: &str) -> String {
         let mut html = String::from(
@@ -741,6 +790,17 @@ mod tests {
         assert!(matches!(&acts[2], Act::Click { count: 1, .. }));
         assert!(matches!(&acts[3], Act::Scroll { notches: -2, .. }));
         assert_eq!(acts[4..], [Act::Secret]);
+    }
+
+    #[test]
+    fn blanks_are_filled_with_plain_values() {
+        let values = [("a".to_owned(), "{b}".to_owned())].into();
+        assert_eq!(fill("{{x}} {a}!", &values), Ok("{x} {b}!".into()));
+        assert!(fill("{b}", &values).is_err());
+        usable("Acme & Co. {1}").unwrap();
+        for bad in ["", "  ", "a\nb", "a\tb", "a\u{8}"] {
+            assert!(usable(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

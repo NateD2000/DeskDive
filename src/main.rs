@@ -288,7 +288,8 @@ async fn launch(
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
     deskdive::control::files::enable(app.control.direct_files);
     deskdive::control::plan::enable(app.control.plan_preview);
-    deskdive::control::success::enable(app.control.success_checks);
+    // Recipes end with a check, and it only looks.
+    deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
     if app.control.audit_trail {
         deskdive::audit::enable(root.join("audit.log"));
     }
@@ -944,6 +945,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     if let Some(Command::Teach(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
         return Ok(deskdive::teach::run(action, &app).await?);
+    }
+    if let Some(Command::Recipe(action)) = &cli.command {
+        let (_, app) = management_app_config(&cli)?;
+        return Ok(deskdive::teach::recipes(action, &app).await?);
     }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;

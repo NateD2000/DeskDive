@@ -75,13 +75,21 @@ pub(crate) use windows_impl::Reader;
 #[cfg(windows)]
 mod windows_impl {
     use super::{Control, LIMIT, clean, normalize};
-    use crate::{desktop::Rect, teach::Field};
+    use crate::{
+        desktop::Rect,
+        teach::{
+            Field,
+            recipe::Target,
+            replay::{Spot, choose},
+        },
+    };
     use windows::Win32::{
         Foundation::POINT,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         },
+        System::Variant::VARIANT,
         UI::{Accessibility::*, WindowsAndMessaging::GetForegroundWindow},
     };
 
@@ -121,6 +129,46 @@ mod windows_impl {
         pub(crate) fn at(&self, x: i32, y: i32) -> Option<Field> {
             let element = unsafe { self.0.as_ref()?.ElementFromPoint(POINT { x, y }) };
             field(&element.ok()?).ok()
+        }
+
+        /// The recorded control in the front window, if exactly one fits.
+        pub(crate) fn find(&self, goal: &Target) -> Option<(Spot, Field)> {
+            let automation = self.0.as_ref()?;
+            let same = |property, value: &Option<String>| unsafe {
+                let value = VARIANT::from(value.as_deref()?);
+                automation.CreatePropertyCondition(property, &value).ok()
+            };
+            let id = same(UIA_AutomationIdPropertyId, &goal.id);
+            let name = same(UIA_NamePropertyId, &goal.name);
+            let condition = match (id, name) {
+                (Some(id), Some(name)) => unsafe { automation.CreateOrCondition(&id, &name) }.ok(),
+                (id, name) => id.or(name),
+            }?;
+            let mut elements = Vec::new();
+            unsafe {
+                let root = automation.ElementFromHandle(GetForegroundWindow()).ok()?;
+                let found = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+                for i in 0..found.Length().ok()? {
+                    // One that vanished meanwhile is no match.
+                    if let Ok(element) = found.GetElement(i)
+                        && element.CurrentIsOffscreen().is_ok_and(|off| !off.as_bool())
+                        && let Ok(field) = field(&element)
+                    {
+                        elements.push((element, field));
+                    }
+                }
+            }
+            let fields: Vec<Field> = elements.iter().map(|(_, field)| field.clone()).collect();
+            let (element, field) = elements.swap_remove(choose(&fields, goal)?);
+            let r = unsafe { element.CurrentBoundingRectangle() }.ok()?;
+            let bounds = Rect {
+                x: r.left,
+                y: r.top,
+                width: (r.right - r.left).try_into().ok()?,
+                height: (r.bottom - r.top).try_into().ok()?,
+            };
+            let name = field.name.clone();
+            Some((Spot { bounds, name }, field))
         }
 
         pub(crate) fn focused(&self) -> Option<Field> {
@@ -249,5 +297,31 @@ mod tests {
         let found = foreground_controls(screen);
         println!("{}", describe(&found).unwrap_or_default());
         assert!(!found.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the live desktop"]
+    fn live_controls_are_found_again_by_name() {
+        let screen = Rect {
+            x: -10000,
+            y: -10000,
+            width: 20000,
+            height: 20000,
+        };
+        let reader = Reader::new().unwrap();
+        let seen = foreground_controls(screen);
+        let again = seen.iter().filter(|c| {
+            let goal = crate::teach::recipe::Target {
+                name: Some(c.name.clone()),
+                kind: Some(c.kind.into()),
+                ..Default::default()
+            };
+            reader
+                .find(&goal)
+                .is_some_and(|(spot, _)| normalize(spot.bounds, screen) == Some(c.at))
+        });
+        // Counts only, because names on the screen can be private.
+        println!("{} of {} found again", again.count(), seen.len());
     }
 }

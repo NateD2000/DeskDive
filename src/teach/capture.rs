@@ -445,6 +445,11 @@ fn follow(
     Ok(())
 }
 
+/// The window in front now.
+pub(super) fn front() -> Place {
+    place(unsafe { GetForegroundWindow() })
+}
+
 fn place(window: HWND) -> Place {
     let mut title = [0u16; 256];
     let len = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
