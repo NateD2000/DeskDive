@@ -173,6 +173,13 @@ impl SafetyAdmission {
                 "Desktop input is disabled in Guide mode".into(),
             ));
         }
+        // Say no to a bad path now. Later, in review, it would pause the session.
+        if let Update::SemanticAction { intent, target, .. } = update
+            && crate::control::files::label(intent).is_some()
+            && let Err(reason) = crate::control::files::plan(intent, target)
+        {
+            return Ok(AdmissionDecision::Block(reason));
+        }
         if mode == ExecutionMode::DryRun {
             let frame = work.before().await?;
             let action = match update {
