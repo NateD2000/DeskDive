@@ -95,6 +95,9 @@ async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)
         .host_str()
         .ok_or(io::ErrorKind::InvalidInput)?
         .trim_matches(['[', ']']);
+    if !crate::net_allow::allowed(host) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let port = url
         .port_or_known_default()
         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -176,6 +179,11 @@ impl Transport {
         header: &'static str,
     ) -> Result<Self, ModelError> {
         let base = parse_endpoint(endpoint)?;
+        if !crate::net_allow::allowed(base.host_str().unwrap_or_default()) {
+            return Err(ModelError::Config(
+                "Host is not in control.network_allowlist".into(),
+            ));
+        }
         let mut headers = HeaderMap::new();
         if let Some(key) = key {
             let raw = if header == "authorization" {

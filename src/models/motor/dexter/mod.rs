@@ -52,6 +52,11 @@ impl Dexter {
             .ok()
             .filter(|url| matches!(url.scheme(), "ws" | "wss") && url.has_host())
             .ok_or_else(|| ModelError::Config("Invalid VLA endpoint".into()))?;
+        if !crate::net_allow::allowed(endpoint.host_str().unwrap_or_default()) {
+            return Err(ModelError::Config(
+                "Host is not in control.network_allowlist".into(),
+            ));
+        }
         if endpoint.path() == "/" {
             endpoint.set_path("/ws");
         }

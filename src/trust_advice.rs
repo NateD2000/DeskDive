@@ -166,6 +166,11 @@ impl Claude {
             .endpoint
             .as_deref()
             .unwrap_or("https://api.anthropic.com/v1");
+        if !url::Url::parse(endpoint)
+            .is_ok_and(|u| crate::net_allow::allowed(u.host_str().unwrap_or_default()))
+        {
+            return Err("Anthropic host is not in control.network_allowlist".into());
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())

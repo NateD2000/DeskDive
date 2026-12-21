@@ -107,6 +107,7 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
     } else {
         deskdive::config::legacy::normalize_v03(&cli_routes(cli)?)?
     };
+    deskdive::net_allow::enable(&config.control.network_allowlist);
     if text_only || matches!(cli.command, Some(Command::Bench { .. })) {
         config.routing.speech = deskdive::config::RoleRoute::Named("disabled".into());
     }
