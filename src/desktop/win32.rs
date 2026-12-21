@@ -26,7 +26,7 @@ use windows_sys::{
 
 use super::*;
 use gdi::{Dib, PhysicalPixels};
-pub(crate) use input::{is_own_input, take_overlay_press};
+pub(crate) use input::{is_own_input, is_own_marker, take_overlay_press};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
 // Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
@@ -94,7 +94,7 @@ pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
 
 /// The frame the user sees. GetWindowRect also covers the invisible resize
 /// borders of Windows 10 and 11, which show whatever lies behind the window.
-unsafe fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
+pub(crate) unsafe fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
     let mut bounds = RECT::default();
     let dwm = unsafe {
         DwmGetWindowAttribute(

@@ -948,6 +948,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         let _claim = deskdive::control::claim::DesktopClaim::try_acquire(&dir.join("copilot-key"))?;
         return Ok(deskdive::overlay::run_copilot_listener()?);
     }
+    if let Some(Command::Teach(action)) = &cli.command {
+        let (_, app) = management_app_config(&cli)?;
+        return Ok(deskdive::teach::run(action, &app)?);
+    }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;
         return Ok(deskdive::trust_advice::run(action, &config_path, &app).await?);
