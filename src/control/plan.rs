@@ -84,7 +84,7 @@ pub(super) fn card(steps: &[String]) -> String {
 }
 
 /// What `update` would be called in a plan, if a plan can hold it.
-fn name(update: &Update) -> Option<String> {
+pub(super) fn name(update: &Update) -> Option<String> {
     Some(match update {
         Update::Ready(Action::Click {
             target: Target::Query(query),

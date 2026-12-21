@@ -12,6 +12,7 @@ use tokio::{
 pub mod block;
 mod canvas;
 pub mod claim;
+pub mod experience;
 pub mod files;
 mod gate;
 mod instant;

@@ -288,6 +288,11 @@ async fn launch(
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
     deskdive::control::files::enable(app.control.direct_files);
     deskdive::control::plan::enable(app.control.plan_preview);
+    deskdive::control::experience::enable(
+        app.control
+            .experience_memory
+            .then(|| root.join("experience.jsonl")),
+    );
     // Recipes end with a check, and it only looks.
     deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
     deskdive::teach::enable(app.teach.enabled);

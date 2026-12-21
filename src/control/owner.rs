@@ -157,6 +157,9 @@ pub(super) struct Owner {
     phone_wait: Option<BoxFuture<'static, crate::remote::phone::Answer>>,
     /// Fork: shown on the phone with the next review.
     phone_note: Option<&'static str>,
+    /// Fork (B4): the request being worked on and its steps that worked.
+    experience_command: Option<String>,
+    experience_steps: Vec<String>,
 }
 
 impl Owner {
@@ -270,6 +273,8 @@ impl Owner {
             active_step: None,
             phone_wait: None,
             phone_note: None,
+            experience_command: None,
+            experience_steps: Vec::new(),
         }
     }
 

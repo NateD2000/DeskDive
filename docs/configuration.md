@@ -104,6 +104,18 @@ These preferences can be changed persistently in `deskdive ui` (`4 System`) or b
   - `enabled`: `false` by default; optional `endpoint`, `timeout_ms`, and `threshold` (`0.0` to `1.0`).
 - Per-provider `[providers.<name>]` fields: optional `timeout_secs` (must be `>= 1`) and `vision_max_edge`.
 
+## Experience memory (fork, off by default)
+
+With `experience_memory = true` under `[control]`, DeskDive keeps the steps of
+the last 100 requests that finished without a failure in `experience.jsonl`
+beside this file. When you ask for something close to one of them, the model
+gets those steps as a note. It is only a hint: every step is still checked and
+asks for Confirm as usual. Text that looks like a password or key is saved as
+`type: (hidden)`. "Finished" only means no step failed, so a request the model gave
+up on can be kept too. With `motor = "direct"` clicks are saved as screen positions,
+which makes the hints weak when windows move.
+Delete the file to forget everything.
+
 ## Phone approval (fork, off by default)
 
 Approve some reviews from your phone while away from the desk. See

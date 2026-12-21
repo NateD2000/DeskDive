@@ -545,6 +545,12 @@ impl Owner {
         }
         let had_command = self.command_origin.take().is_some();
         let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
+        let steps = std::mem::take(&mut self.experience_steps);
+        if let Some(command) = self.experience_command.take()
+            && outcome == CommandOutcome::Completed
+        {
+            crate::control::experience::save(&command, steps);
+        }
         if let Some((reply, outcome)) = self.terminal.take() {
             self.overlay.set_companion_outcome(outcome);
             let _ = reply.send(Ok(outcome));
@@ -573,6 +579,17 @@ impl Owner {
         dry_run: bool,
         result: &Result<ResultMsg, ControlError>,
     ) {
+        let disposition = step_disposition(result);
+        if !dry_run
+            && matches!(
+                disposition,
+                crate::telemetry::history::HistoryDisposition::Executed
+                    | crate::telemetry::history::HistoryDisposition::Verified
+            )
+            && let Some(name) = step.name.clone()
+        {
+            self.experience_steps.push(name);
+        }
         let turn = self.turn.as_mut().expect("step belongs to an active turn");
         let offset_ms = turn.started.elapsed().as_millis() as u64;
         if step.before.is_some() || step.after.is_some() {
@@ -589,7 +606,6 @@ impl Owner {
             .map_or((0, HistoryDescriptor::NonSpatial), |p| {
                 (p.display_ref, p.descriptor)
             });
-        let disposition = step_disposition(result);
         crate::audit::record(
             "action",
             serde_json::json!({"session": self.status.session_id, "turn": self.turn_id,
@@ -704,6 +720,8 @@ pub(super) struct Step {
     /// Fork: frames for the step timeline, kept only when it is on.
     pub before: Option<Arc<image::RgbaImage>>,
     after: Option<Arc<image::RgbaImage>>,
+    /// Fork (B4): how the step reads in a remembered request.
+    pub name: Option<String>,
 }
 
 impl Step {
@@ -739,6 +757,9 @@ impl Step {
             confirmed,
             before: None,
             after: None,
+            name: crate::control::experience::enabled()
+                .then(|| crate::control::experience::name(update))
+                .flatten(),
         })
     }
 }

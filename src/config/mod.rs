@@ -245,6 +245,9 @@ pub struct ControlSettings {
     /// Fork: let the model prove a task is done: a file exists, a window is open
     /// or text is on screen. Read-only.
     pub success_checks: bool,
+    /// Fork: remember the steps of requests that finished well and show the model
+    /// the closest one as a hint. Kept in experience.jsonl; delete it to forget.
+    pub experience_memory: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -281,6 +284,7 @@ impl Default for ControlSettings {
             direct_files: false,
             plan_preview: false,
             success_checks: false,
+            experience_memory: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }
