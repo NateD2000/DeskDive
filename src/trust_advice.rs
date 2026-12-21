@@ -190,7 +190,7 @@ impl Claude {
             model: provider
                 .model
                 .clone()
-                .unwrap_or_else(|| "claude-opus-5-5".into()),
+                .unwrap_or_else(|| "claude-opus-5-6".into()),
         })
     }
 
@@ -220,7 +220,7 @@ impl Claude {
     ) -> Result<Option<String>, String> {
         let fallback = self.model.starts_with("claude-fable-5-")
             || self.model.starts_with("claude-opus-5")
-            || self.model == "claude-sonnet-5-5";
+            || self.model.starts_with("claude-sonnet-5-");
         let mut messages = vec![json!({"role": "user", "content": question})];
         crate::audit::record(
             "model_request",

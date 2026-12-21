@@ -64,7 +64,7 @@ pub struct MemoryStore {
     profile: MemoryProfileId,
 }
 
-fn contains_sensitive_memory(text: &str) -> bool {
+pub(crate) fn contains_sensitive_memory(text: &str) -> bool {
     if super::looks_secret(text) {
         return true;
     }

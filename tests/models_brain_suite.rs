@@ -5101,6 +5101,49 @@ fn gemini_http_requires_explicit_model() {
 }
 
 #[tokio::test]
+async fn newer_claude_models_think_adaptively_and_accept_dropped_screenshots() {
+    for (name, adaptive) in [
+        ("claude-sonnet-5-6", true),
+        ("claude-opus-5-6", true),
+        ("claude-sonnet-4-6", false),
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "anthropic");
+        p.model = Some(name.into());
+        // An old budget setting must not reach a model that refuses it.
+        p.thinking = adaptive.then_some(true);
+        let model = brain::build(&p, Some("test")).unwrap();
+        let server = async {
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            let beta = "anthropic-beta: thinking-binding-controls-2026-08-01\r\n";
+            assert_eq!(request.head.contains(beta), adaptive, "{name}");
+            if adaptive {
+                assert_eq!(
+                    body["thinking"],
+                    json!({"type": "adaptive",
+                        "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+                );
+                assert_eq!(body["max_tokens"], json!(20_000));
+            } else {
+                assert!(body.get("thinking").is_none());
+                assert_eq!(body["max_tokens"], json!(4096));
+            }
+            request
+                .respond(
+                    "text/event-stream",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+                )
+                .await;
+        };
+        let input = stream::iter(vec![BrainInput::Text("go".into())]).boxed();
+        let (_, events) = tokio::join!(server, model.open(context(), input).collect::<Vec<_>>());
+        // A refusal is not a finished request.
+        assert!(matches!(events.last(), Some(Err(_))), "{name}: {events:?}");
+    }
+}
+
+#[tokio::test]
 async fn anthropic_thinking_preserves_signed_and_redacted_blocks_across_tool_results() {
     let listener = bind().await;
     let mut p = profile(&listener, "anthropic");

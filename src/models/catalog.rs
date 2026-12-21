@@ -1059,16 +1059,18 @@ pub(in crate::models) fn resolve_tariff(
             cached_in_nano: 200,
             out_nano: 40000,
         }),
-        (EnginePresetId::Anthropic, "claude-opus-5-5") => Some(Tariff::Flat {
+        (EnginePresetId::Anthropic, "claude-opus-5-5" | "claude-opus-5-6") => Some(Tariff::Flat {
             fresh_in_nano: 4000,
             cached_in_nano: 200,
             out_nano: 20000,
         }),
-        (EnginePresetId::Anthropic, "claude-sonnet-5-5") => Some(Tariff::Flat {
-            fresh_in_nano: 2000,
-            cached_in_nano: 100,
-            out_nano: 10000,
-        }),
+        (EnginePresetId::Anthropic, "claude-sonnet-5-5" | "claude-sonnet-5-6") => {
+            Some(Tariff::Flat {
+                fresh_in_nano: 2000,
+                cached_in_nano: 100,
+                out_nano: 10000,
+            })
+        }
         (EnginePresetId::DeepSeek, "deepseek-chat" | "deepseek-reasoner") => Some(Tariff::Flat {
             fresh_in_nano: 300,
             cached_in_nano: 6,

@@ -771,6 +771,8 @@ impl Owner {
             self.listen();
         }
         let Some(update) = instant else {
+            self.experience_steps.clear();
+            self.experience_command = crate::control::experience::enabled().then(|| text.clone());
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
@@ -802,6 +804,13 @@ impl Owner {
         self.hud_command = match &input {
             BrainInput::Text(text) => Some(Arc::from(text.as_str())),
             _ => None,
+        };
+        // Added after the HUD copy, so the note only reaches the model.
+        let input = match input {
+            BrainInput::Text(text) if self.experience_command.is_some() => {
+                BrainInput::Text(crate::control::experience::with_hint(&text))
+            }
+            input => input,
         };
         let mut work = self.work();
         let request = self.config.capture.clone();
