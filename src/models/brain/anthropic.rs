@@ -42,6 +42,14 @@ pub(super) fn thinking_budget(profile: &ProfileConfig) -> Result<Option<u32>, Mo
     Ok(Some(budget))
 }
 
+/// Fork: Claude 5.5 and later always think, reject a thinking budget, and tie
+/// each thinking block to the exact history before it.
+fn always_thinks(model: &str) -> bool {
+    ["claude-opus-5-", "claude-sonnet-5-", "claude-fable-5-"]
+        .iter()
+        .any(|family| model.starts_with(family))
+}
+
 pub(super) fn request(
     transport: &Transport,
     mut body: Value,
@@ -50,7 +58,19 @@ pub(super) fn request(
     breakpoint: bool,
 ) -> RequestBuilder {
     body["max_tokens"] = json!(thinking_budget.map_or(4096, |budget| budget + 4096));
-    if let Some(budget) = thinking_budget {
+    let adaptive = body["model"].as_str().is_some_and(always_thinks);
+    if adaptive {
+        // Thinking counts toward the limit.
+        body["max_tokens"] = json!(20_000);
+        // Old screenshots leave the history each turn, which would otherwise
+        // be refused as an edited conversation.
+        // shortcut: this drops earlier thinking; keep the history append-only
+        // if long tasks get worse.
+        body["thinking"] = json!({
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        });
+    } else if let Some(budget) = thinking_budget {
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     }
     body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
@@ -62,7 +82,9 @@ pub(super) fn request(
     let request = transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01");
-    let request = if thinking_budget.is_some() {
+    let request = if adaptive {
+        request.header("anthropic-beta", "thinking-binding-controls-2026-08-01")
+    } else if thinking_budget.is_some() {
         request.header("anthropic-beta", "interleaved-thinking-2025-05-14")
     } else {
         request
@@ -213,6 +235,9 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
         }
         Some("message_delta") if delta["stop_reason"] == "max_tokens" => {
             return Err(ModelError::Protocol("Incomplete Messages response".into()));
+        }
+        Some("message_delta") if delta["stop_reason"] == "refusal" => {
+            return Err(ModelError::Protocol("Claude declined this request".into()));
         }
         Some("message_stop") => return Ok(true),
         _ => {}

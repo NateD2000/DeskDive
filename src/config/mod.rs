@@ -253,7 +253,7 @@ pub struct ControlSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_allowlist: Vec<String>,
     /// Fork: after two failed steps or a confirmation, the rest of the task
-    /// runs on this brain model (same provider), e.g. claude-opus-5-5.
+    /// runs on this brain model (same provider), e.g. claude-opus-5-6.
     pub escalate_model: Option<String>,
 }
 
