@@ -290,6 +290,7 @@ async fn launch(
     deskdive::control::plan::enable(app.control.plan_preview);
     // Recipes end with a check, and it only looks.
     deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
+    deskdive::teach::enable(app.teach.enabled);
     if app.control.audit_trail {
         deskdive::audit::enable(root.join("audit.log"));
     }
@@ -944,11 +945,21 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     }
     if let Some(Command::Teach(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
-        return Ok(deskdive::teach::run(action, &app).await?);
+        let result = deskdive::teach::run(action, &app).await;
+        return Ok(if cli.hold {
+            deskdive::teach::hold(result)
+        } else {
+            result
+        }?);
     }
     if let Some(Command::Recipe(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
-        return Ok(deskdive::teach::recipes(action, &app).await?);
+        let result = deskdive::teach::recipes(action, &app).await;
+        return Ok(if cli.hold {
+            deskdive::teach::hold(result)
+        } else {
+            result
+        }?);
     }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;

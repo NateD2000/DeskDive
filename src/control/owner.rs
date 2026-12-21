@@ -673,7 +673,15 @@ impl Owner {
                 // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
                     match self.resume().await {
-                        Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
+                        Ok(()) => match crate::teach::spoken::act(&text) {
+                            Some(Ok(say)) => {
+                                let _ = self.events.send(SessionEvent::Text(say));
+                                // Ends the reply, so it is spoken now.
+                                let _ = self.events.send(SessionEvent::State(self.status.state));
+                            }
+                            Some(Err(error)) => self.report_error(error),
+                            None => self.command(CommandOrigin::LocalText, text, None).await,
+                        },
                         Err(error) => self.report_error(error),
                     }
                 }
