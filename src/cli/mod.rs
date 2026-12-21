@@ -349,6 +349,24 @@ pub enum TeachCommand {
     Stop,
     /// List saved recordings.
     List,
+    /// Turn a recording into a recipe draft and open it for review. Sends the
+    /// typed text, window titles and button names to Claude, but no pictures.
+    Draft {
+        /// Defaults to the newest recording.
+        id: Option<uuid::Uuid>,
+        /// Send nothing: you add the blanks yourself.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Open a draft again, after editing it for example.
+    Show { id: Option<uuid::Uuid> },
+    /// Save a draft as a recipe you can run.
+    Accept {
+        id: uuid::Uuid,
+        /// Overwrite a recipe with the same name.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Delete a saved recording.
     Discard { id: uuid::Uuid },
 }

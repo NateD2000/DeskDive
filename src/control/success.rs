@@ -36,7 +36,7 @@ pub(super) fn target(update: &Update) -> Option<&str> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Check {
+pub(crate) enum Check {
     File(String),
     Window(String),
     Text(String),
@@ -47,7 +47,7 @@ fn squash(text: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-pub(super) fn parse(target: &str) -> Result<Check, String> {
+pub(crate) fn parse(target: &str) -> Result<Check, String> {
     const USE: &str = "Use \"file: path\", \"window: title words\" or \"text: words\"";
     let (kind, rest) = target.split_once(':').ok_or(USE)?;
     if squash(rest).is_empty() {
