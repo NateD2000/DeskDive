@@ -94,9 +94,11 @@ pub(super) fn sensitive_typing(
     update: &Update,
     window: Option<&crate::desktop::WindowInfo>,
 ) -> bool {
-    let Some(window) = window.filter(|_| typing(update)) else {
-        return false;
-    };
+    window.is_some_and(|window| typing(update) && sensitive_title(window))
+}
+
+/// Whether the title says sign-in, payment or a one-time code.
+pub(in crate::control) fn sensitive_title(window: &crate::desktop::WindowInfo) -> bool {
     let title = window.title.to_lowercase();
     [
         "password",
@@ -129,6 +131,19 @@ fn keyboard_only(update: &Update) -> bool {
     )
 }
 
+/// Whether `key` names the program that owns the window. Keys may leave out
+/// ".exe": "Code" or "Code.exe".
+pub(in crate::control) fn names_app(
+    key: &str,
+    window: &crate::desktop::WindowInfo,
+    process: &str,
+) -> bool {
+    let program = process.strip_suffix(".exe").unwrap_or(process);
+    key.eq_ignore_ascii_case(window.app.as_deref().unwrap_or_default())
+        || (!program.is_empty()
+            && (key.eq_ignore_ascii_case(process) || key.eq_ignore_ascii_case(program)))
+}
+
 /// Fork: the strictest per-app mode that matches the focused window. Rules only
 /// relax by the app name, which a web page can't set. Stricter rules also match
 /// title text, so "Chase" in a browser title confirms every step.
@@ -138,17 +153,12 @@ pub(super) fn app_mode(
     process: Option<&str>,
 ) -> Option<ExecutionMode> {
     let window = window?;
-    let app = window.app.as_deref().unwrap_or_default();
-    // Keys may name the program with or without ".exe": "Code" or "Code.exe".
     let process = process.unwrap_or_default();
-    let program = process.strip_suffix(".exe").unwrap_or(process);
     let title = window.title.to_lowercase();
     rules
         .iter()
         .filter(|(key, mode)| {
-            key.eq_ignore_ascii_case(app)
-                || (!program.is_empty()
-                    && (key.eq_ignore_ascii_case(process) || key.eq_ignore_ascii_case(program)))
+            names_app(key, window, process)
                 || (**mode > ExecutionMode::Standard && title.contains(&key.to_lowercase()))
         })
         .map(|(_, mode)| *mode)

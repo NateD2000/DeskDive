@@ -93,6 +93,14 @@ pub(crate) fn is_explicit_query(query: &str) -> bool {
     explicit_bounds(query).is_some()
 }
 
+/// What the target is called. Empty when only its position is known.
+pub(crate) fn label(query: &str) -> String {
+    match serde_json::from_str(query) {
+        Ok(ExplicitBounds { label, .. }) => label.unwrap_or_default(),
+        _ => query.to_owned(),
+    }
+}
+
 /// The query as a person should read it on a Confirm card.
 pub(crate) fn shown(query: &str) -> String {
     match serde_json::from_str(query) {

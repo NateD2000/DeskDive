@@ -18,6 +18,7 @@ pub mod net_allow;
 pub mod ocr;
 pub mod overlay;
 pub mod recording;
+pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod session;
 pub mod teach;

@@ -96,6 +96,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub teach: TeachConfig,
     #[serde(default)]
+    pub remote_approval: RemoteApprovalConfig,
+    #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
 }
 
@@ -111,6 +113,7 @@ impl Default for AppConfig {
             recording: RecordingSettings::default(),
             watch: WatchConfig::default(),
             teach: TeachConfig::default(),
+            remote_approval: RemoteApprovalConfig::default(),
             uplinks: BTreeMap::new(),
         }
     }
@@ -312,6 +315,49 @@ impl Default for TeachConfig {
             max_minutes: 30,
             keep_traces: 20,
         }
+    }
+}
+
+/// Fork: approve some actions from your phone. Off until switched on and a
+/// phone is enrolled at this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteApprovalConfig {
+    pub enabled: bool,
+    /// Where the phone page lives, such as "https://approve.example.com".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub window_secs: u64,
+    pub max_requests_per_hour: u32,
+    /// Apps, or words in a window title, that always need this computer.
+    pub local_only_apps: Vec<String>,
+}
+
+impl Default for RemoteApprovalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay_url: None,
+            window_secs: 600,
+            max_requests_per_hour: 60,
+            local_only_apps: Vec::new(),
+        }
+    }
+}
+
+impl RemoteApprovalConfig {
+    /// The web origin a passkey is tied to: https, a host name, nothing else.
+    pub fn origin(&self) -> Option<url::Url> {
+        let url = url::Url::parse(self.relay_url.as_deref()?).ok()?;
+        (url.scheme() == "https"
+            && url.domain().is_some()
+            && url.port().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(url)
     }
 }
 
@@ -721,6 +767,7 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "recording",
             "watch",
             "teach",
+            "remote_approval",
             "uplinks",
         ]
         .iter()
@@ -814,6 +861,21 @@ impl AppConfig {
         {
             return Err(invalid(
                 "network_allowlist takes host names such as api.anthropic.com",
+            ));
+        }
+        let remote = &self.remote_approval;
+        if (remote.enabled || remote.relay_url.is_some()) && remote.origin().is_none() {
+            return Err(invalid(
+                "remote_approval.relay_url must look like https://approve.example.com",
+            ));
+        }
+        if !(10..=600).contains(&remote.window_secs)
+            || remote.max_requests_per_hour == 0
+            || remote.local_only_apps.iter().any(|a| a.trim().is_empty())
+        {
+            return Err(invalid(
+                "remote_approval needs window_secs from 10 to 600, max_requests_per_hour above 0 \
+                 and no blank app names",
             ));
         }
         if let Some(eot) = &self.control.speech_eot {
@@ -965,7 +1027,7 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 10)?;
+        let mut state = serializer.serialize_struct("AppConfig", 11)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
@@ -975,6 +1037,7 @@ impl Serialize for AppConfig {
         state.serialize_field("recording", &self.recording)?;
         state.serialize_field("watch", &self.watch)?;
         state.serialize_field("teach", &self.teach)?;
+        state.serialize_field("remote_approval", &self.remote_approval)?;
         state.serialize_field("uplinks", &self.uplinks)?;
         state.end()
     }
