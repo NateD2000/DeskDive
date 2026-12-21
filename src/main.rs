@@ -294,7 +294,8 @@ async fn launch(
     if app.control.audit_trail {
         deskdive::audit::enable(root.join("audit.log"));
     }
-    let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let (models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    runtime.phone = deskdive::remote::enroll::load(&root, &app);
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
         Command::Run { headless, .. } => *headless,
@@ -959,6 +960,33 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             deskdive::teach::hold(result)
         } else {
             result
+        }?);
+    }
+    if let Some(Command::Remote(action)) = &cli.command {
+        let (_, app) = management_app_config(&cli)?;
+        let root = default_config_dir().ok_or("Home directory unavailable")?;
+        use deskdive::{cli::RemoteCommand, remote::enroll};
+        if app.control.audit_trail {
+            deskdive::audit::enable(root.join("audit.log"));
+        }
+        return Ok(match action {
+            RemoteCommand::Enroll => {
+                // The running DeskDive would draw over the card, and must reload anyway.
+                let _claim = desktop_claim(&app)?;
+                enroll::enroll(&root, &app).await
+            }
+            RemoteCommand::Revoke => enroll::revoke(&root, &app).await,
+            RemoteCommand::Status => enroll::status(&root, &app),
+            RemoteCommand::Token => {
+                use std::io::IsTerminal;
+                if std::io::stdout().is_terminal() {
+                    Err("Pipe this into wrangler; it is not shown on screen".to_owned())
+                } else {
+                    let store = deskdive::config::EnvFileStore::new(root.join("env"));
+                    print!("{}", enroll::relay_token(&store)?);
+                    Ok(())
+                }
+            }
         }?);
     }
     if let Some(Command::Trust(action)) = &cli.command {

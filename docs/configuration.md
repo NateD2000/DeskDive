@@ -104,6 +104,23 @@ These preferences can be changed persistently in `deskdive ui` (`4 System`) or b
   - `enabled`: `false` by default; optional `endpoint`, `timeout_ms`, and `threshold` (`0.0` to `1.0`).
 - Per-provider `[providers.<name>]` fields: optional `timeout_secs` (must be `>= 1`) and `vision_max_edge`.
 
+## Phone approval (fork, off by default)
+
+Approve some reviews from your phone while away from the desk. See
+`SECURITY.md` for which ones, and `relay/README.md` to put the relay online.
+
+```toml
+[remote_approval]
+enabled = false
+relay_url = "https://approve.example.com"  # https, host name only; the passkey is tied to it
+window_secs = 600             # how long a phone-approvable review waits, 10 to 600
+max_requests_per_hour = 60
+local_only_apps = ["Chase"]   # apps, or title words, that always need the desk
+```
+
+Pair a phone with `deskdive remote enroll` while DeskDive is closed, check with
+`deskdive remote status`, unpair with `deskdive remote revoke`. If
+`control.network_allowlist` is set, add the relay's host to it.
 ## Network proxies
 
 Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `doctor` and `provider test` stay direct.

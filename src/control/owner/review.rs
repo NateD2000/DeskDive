@@ -6,6 +6,8 @@ use super::*;
 pub enum ReviewOrigin {
     PhysicalHud,
     PhysicalShortcut,
+    /// Fork: a passkey answer from the enrolled phone, checked here.
+    RemotePasskey,
 }
 
 /// Evidence for one presentation of a review. Only control can mint it after
@@ -149,6 +151,9 @@ impl Owner {
         });
         let mut scene = self.scene();
         let context = self.hud_context();
+        let phone = self.runtime.phone.clone().filter(|phone| phone.available());
+        let app_trust = self.config.app_trust.clone();
+        let note = self.phone_note.take();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
@@ -166,9 +171,15 @@ impl Owner {
                         "Target outside captured display".into(),
                     ));
                 }
+                let ask = phone.as_ref().and_then(|phone| {
+                    ask_phone(phone, &update, &frame, &pin, &prompt, &app_trust, note)
+                });
+                let timeout = phone
+                    .filter(|_| ask.is_some())
+                    .map_or(timeout, |p| p.window);
                 work.present_review(scene, context, prompt, pin.preview(), timeout)
                     .await?;
-                Ok(pin)
+                Ok((pin, ask))
             }
             .await;
             (work, Completion::Proposed(reply, result))
@@ -263,6 +274,13 @@ impl Owner {
         let Some(pin) = pending.pin.clone() else {
             return;
         };
+        // Answered here or there; the phone is not asked again for this one.
+        self.phone_wait = None;
+        if origin != ReviewOrigin::RemotePasskey
+            && let Some(phone) = &self.runtime.phone
+        {
+            phone.desk_confirmed();
+        }
         crate::audit::record(
             "approval_given",
             serde_json::json!({"session": self.status.session_id, "review": id,
@@ -335,6 +353,17 @@ impl Owner {
                 self.execute(pending.update, reply, Some((approval, pin)));
                 return;
             }
+            // A late approval found the screen changed: show the phone the new one.
+            Ok(Gate::Block(_))
+                if approval.origin() == ReviewOrigin::RemotePasskey
+                    && self.runtime.phone.as_ref().is_some_and(|p| p.available())
+                    && self.permits(&reply.origin) =>
+            {
+                self.pending = None;
+                self.phone_note = Some("The screen changed, so approve again.");
+                self.propose(pending.update, reply, approval.review_id());
+                return;
+            }
             Ok(Gate::Block(reason)) => Ok(ResultMsg::Failed(reason)),
             Ok(_) => Ok(ResultMsg::Failed("Review expired".into())),
             Err(err) => Err(err),
@@ -342,4 +371,98 @@ impl Owner {
         let _ = self.interrupt(Paused).await;
         self.finish_review(approval, Some(reply), result);
     }
+}
+
+impl Owner {
+    pub(super) async fn phone_answered(&mut self, answer: crate::remote::phone::Answer) {
+        use crate::remote::phone::Answer;
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let (review_id, presentation_id) =
+            (pending.prompt.review_id, pending.prompt.presentation_id);
+        match answer {
+            Answer::Approved(approval)
+                if approval.review_id() == review_id
+                    && approval.presentation_id() == presentation_id =>
+            {
+                self.activate_review(review_id, ReviewOrigin::RemotePasskey)
+                    .await;
+            }
+            Answer::Approved(_) | Answer::Denied => {
+                let _ = self.cancel_review(review_id).await;
+            }
+            // The desk can still decide until the time runs out.
+            Answer::Nothing => {}
+        }
+    }
+}
+
+/// What to show the phone, when it may approve this review at all.
+fn ask_phone(
+    phone: &crate::remote::phone::Phone,
+    update: &Update,
+    frame: &Observation,
+    pin: &ResolvedAction,
+    prompt: &ReviewPrompt,
+    app_trust: &std::collections::BTreeMap<String, ExecutionMode>,
+    note: Option<&'static str>,
+) -> Option<crate::remote::phone::Ask> {
+    let window = frame.active_window.as_ref()?;
+    let process = crate::desktop::window_process(window);
+    let tier = crate::control::tier::tier(
+        update,
+        Some(window),
+        process.as_deref(),
+        app_trust,
+        &phone.local_only_apps,
+    );
+    (tier == crate::control::tier::Tier::Remote).then(|| crate::remote::phone::Ask {
+        review_id: prompt.review_id,
+        presentation_id: prompt.presentation_id,
+        action: gate::summary(update),
+        app: window.app.clone().unwrap_or_else(|| window.title.clone()),
+        note,
+        image: picture(frame, pin, window.bounds),
+    })
+}
+
+/// A small JPEG of the screen around the target, or the window's middle.
+fn picture(
+    frame: &Observation,
+    pin: &ResolvedAction,
+    window: Option<crate::desktop::Rect>,
+) -> Option<Vec<u8>> {
+    let (x, y) = match &pin.step {
+        ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. }
+        | ResolvedStep::Move(target) => target.point,
+        _ => {
+            let w = window?;
+            (w.x + w.width as i32 / 2, w.y + w.height as i32 / 2)
+        }
+    };
+    let (image, bounds) = (&frame.frame, frame.bounds);
+    if bounds.width == 0 || bounds.height == 0 {
+        return None;
+    }
+    let scale = f64::from(image.width()) / f64::from(bounds.width);
+    let (w, h) = (image.width().min(480), image.height().min(270));
+    let at = |p: i32, origin: i32, size: u32, max: u32| {
+        let p = (f64::from(p - origin) * scale) as i64 - i64::from(size / 2);
+        p.clamp(0, i64::from(max - size)) as u32
+    };
+    let part = image::imageops::crop_imm(
+        image.as_ref(),
+        at(x, bounds.x, w, image.width()),
+        at(y, bounds.y, h, image.height()),
+        w,
+        h,
+    )
+    .to_image();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 60)
+        .encode_image(&image::DynamicImage::ImageRgba8(part).to_rgb8())
+        .ok()?;
+    Some(jpeg)
 }
