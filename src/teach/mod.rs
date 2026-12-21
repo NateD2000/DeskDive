@@ -23,6 +23,7 @@ use crate::{
 mod capture;
 pub mod recipe;
 pub mod replay;
+pub(crate) mod spoken;
 
 const TRACE: &str = "trace.jsonl";
 const DRAFT: &str = "draft.json";
@@ -374,6 +375,40 @@ fn accept(id: Uuid, dir: &Path, recipes: &Path, replace: bool) -> Result<(), Str
     Ok(())
 }
 
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the bar take Teach phrases.
+pub fn enable(on: bool) {
+    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keeps a window that the bar opened until the person has read the result.
+pub fn hold(result: Result<(), String>) -> Result<(), String> {
+    if let Err(error) = &result {
+        println!("{error}");
+    }
+    println!("Press Enter to close this window.");
+    let _ = io::stdin().lock().read_line(&mut String::new());
+    result
+}
+
+fn recipe_files(recipes: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(recipes)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    found.sort();
+    found
+}
+
 fn audit(app: &AppConfig) {
     if app.control.audit_trail
         && let Some(path) = crate::audit::path()
@@ -440,18 +475,13 @@ pub async fn recipes(action: &RecipeCommand, app: &AppConfig) -> Result<(), Stri
                 return Err("Teach is off. Set enabled = true under [teach] first.".into());
             }
             let (name, path) = recipe_file(&recipes, name)?;
+            // Two at once would mix their steps.
+            let _claim = crate::control::claim::DesktopClaim::try_acquire(&recipes)
+                .map_err(|_| "Another recipe is running")?;
             replay(&name, &load_recipe(&path)?, set).await
         }
         RecipeCommand::List => {
-            let mut found: Vec<PathBuf> = fs::read_dir(&recipes)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|e| e == "json"))
-                .collect();
-            found.sort();
-            for path in found {
+            for path in recipe_files(&recipes) {
                 let file = path.file_stem().unwrap_or_default().to_string_lossy();
                 match load_recipe(&path) {
                     Ok(recipe) => println!("{file}  {}", recipe.purpose),
@@ -485,6 +515,9 @@ async fn replay(name: &str, recipe: &Recipe, set: &[String]) -> Result<(), Strin
         .map_err(|e| e.to_string())?
         .ok_or("DeskDive is not running. Start it first.")?;
     let values = values(recipe, set, ask_blank)?;
+    for (blank, value) in &values {
+        println!("{blank}: {value}");
+    }
     crate::audit::record("teach", json!({"state": "run", "recipe": name}));
     let result = replay::run(&host, recipe, &values, &mut replay::Here).await;
     crate::audit::record(

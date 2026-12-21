@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TOML")]
     pub config: Option<PathBuf>,
 
+    /// Keep the window open at the end. The bar uses it.
+    #[arg(long, global = true, hide = true)]
+    pub hold: bool,
+
     /// Distance in pixels from the top of the display to the HUD pill.
     /// Raise it on notched displays so the pill clears the camera housing
     /// (for example 72 on a 2x MacBook Pro). Clamped inside the display.

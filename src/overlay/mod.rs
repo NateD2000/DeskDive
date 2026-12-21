@@ -22,6 +22,8 @@ pub(crate) mod wayland;
 mod win32;
 #[cfg(target_os = "windows")]
 pub use win32::run_copilot_listener;
+#[cfg(target_os = "windows")]
+pub(crate) use win32::{launch_self, pill_hotkey};
 #[cfg(target_os = "linux")]
 mod x11;
 

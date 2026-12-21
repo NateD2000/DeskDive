@@ -302,6 +302,26 @@ impl Drop for Hook {
     }
 }
 
+pub(super) fn recording() -> bool {
+    !unsafe { FindWindowW(CLASS, null()) }.is_null()
+}
+
+/// Whether this opens DeskDive's bar, by hotkey or the Copilot key (F23). That
+/// is how the person ends a recording, not part of the task.
+fn opens_bar(vk: u16, [ctrl, alt, shift, win]: [bool; 4], hotkey: Option<(u32, u32)>) -> bool {
+    let held = [
+        (ctrl, MOD_CONTROL),
+        (alt, MOD_ALT),
+        (shift, MOD_SHIFT),
+        (win, MOD_WIN),
+    ];
+    let mods = held
+        .iter()
+        .filter(|(held, _)| *held)
+        .fold(0, |all, (_, one)| all | one);
+    vk == VK_F23 || hotkey == Some((mods, vk.into()))
+}
+
 /// Asks a running recording to finish.
 pub(super) fn stop() -> bool {
     unsafe {
@@ -416,6 +436,9 @@ fn follow(
                 mods,
                 caps,
             } => {
+                if opens_bar(vk, mods, crate::overlay::pill_hotkey()) {
+                    continue;
+                }
                 let typed = Typed {
                     ms,
                     field: reader.focused(),
@@ -535,6 +558,16 @@ fn key_name(vk: u16) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_the_bar_is_not_part_of_the_task() {
+        let hotkey = Some((MOD_CONTROL | MOD_ALT, u32::from(b'K')));
+        let k = u16::from(b'K');
+        assert!(opens_bar(k, [true, true, false, false], hotkey));
+        assert!(!opens_bar(k, [true, false, false, false], hotkey));
+        assert!(!opens_bar(k, [true, true, false, false], None));
+        assert!(opens_bar(VK_F23, [false, false, true, true], None));
+    }
 
     #[test]
     fn keys_become_text_or_names() {

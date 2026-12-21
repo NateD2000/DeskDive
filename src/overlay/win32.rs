@@ -132,9 +132,8 @@ fn listen_for_dictation(pill: HWND) {
         System::DataExchange::AddClipboardFormatListener,
         UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey},
     };
-    let spec = std::env::var("DESKDIVE_HOTKEY").unwrap_or_else(|_| "Ctrl+Alt+K".into());
     unsafe {
-        if let Some((mods, key)) = hotkey(&spec) {
+        if let Some((mods, key)) = pill_hotkey() {
             RegisterHotKey(pill, 1, mods | MOD_NOREPEAT, key);
         }
         AddClipboardFormatListener(pill);
@@ -215,18 +214,15 @@ unsafe extern "system" fn closed_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe { CallNextHookEx(null_mut(), code, wp, lp) }
 }
 
-/// The same as the Start menu shortcut: `deskdive run`, console minimized.
-fn start_deskdive() {
+/// Starts this program again in a console of its own.
+pub(crate) fn launch_self(args: &str, hidden: bool) -> bool {
+    launch(args, if hidden { SW_HIDE } else { SW_SHOWNORMAL })
+}
+
+fn launch(args: &str, show: i32) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    // Its window takes a moment to appear; don't start a second one.
-    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
-        return;
-    }
-    *last = Some(Instant::now());
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     let wide = |s: &std::ffi::OsStr| -> Vec<u16> {
         std::os::windows::ffi::OsStrExt::encode_wide(s)
@@ -235,16 +231,31 @@ fn start_deskdive() {
     };
     let dir = exe.parent().map(|d| wide(d.as_os_str())).unwrap_or(vec![0]);
     let exe = wide(exe.as_os_str());
-    unsafe {
+    let args = wide(args.as_ref());
+    let result = unsafe {
         ShellExecuteW(
             null_mut(),
             null(),
             exe.as_ptr(),
-            w!("run"),
+            args.as_ptr(),
             dir.as_ptr(),
-            SW_SHOWMINNOACTIVE,
+            show,
         )
     };
+    // Up to 32 is an error code.
+    result as isize > 32
+}
+
+/// The same as the Start menu shortcut: `deskdive run`, console minimized.
+fn start_deskdive() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Its window takes a moment to appear; don't start a second one.
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    launch("run", SW_SHOWMINNOACTIVE);
 }
 static PILL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -288,6 +299,11 @@ unsafe extern "system" fn copilot_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRE
 
 fn mask_win_key() {
     send_keys(&[(0xE8, false), (0xE8, true)]);
+}
+
+/// The keys that open the pill, if any.
+pub(crate) fn pill_hotkey() -> Option<(u32, u32)> {
+    hotkey(&std::env::var("DESKDIVE_HOTKEY").unwrap_or_else(|_| "Ctrl+Alt+K".into()))
 }
 
 /// "Ctrl+Alt+K" to RegisterHotKey modifiers and virtual key. Letters, digits
