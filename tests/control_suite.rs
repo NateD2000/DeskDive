@@ -526,6 +526,26 @@ async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
 }
 
 #[tokio::test]
+async fn resume_then_edit_opens_the_editor_from_a_pause() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    submit(&control, Update::Begin(Kind::Action)).await.unwrap();
+    io.physical(key("a"));
+    until_state(&control, SessionState::Paused).await;
+    io.hud.push(OverlayEvent::ResumeClicked);
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.hud.push(OverlayEvent::SubmitCommand("go".into()));
+    timeout(Duration::from_secs(5), async {
+        while io.brains.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn begin_edit_releases_before_focus_and_locks_execution_until_submit_or_resume() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

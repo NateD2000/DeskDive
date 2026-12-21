@@ -20,6 +20,8 @@ mod render;
 pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
 mod win32;
+#[cfg(target_os = "windows")]
+pub use win32::run_copilot_listener;
 #[cfg(target_os = "linux")]
 mod x11;
 

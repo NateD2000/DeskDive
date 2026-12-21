@@ -221,6 +221,28 @@ fn narrow_pill_preserves_status_and_review_controls() {
 }
 
 #[test]
+fn the_hotkey_resumes_a_paused_session_before_opening_the_editor() {
+    for (state, expected) in [
+        (
+            PillState::Paused,
+            vec![OverlayEvent::ResumeClicked, OverlayEvent::BeginEdit],
+        ),
+        (PillState::Ready, vec![OverlayEvent::BeginEdit]),
+    ] {
+        let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+        let mut events = hud.events.stream();
+        hud.present(scene(state), true).unwrap();
+        hud.windows.inputs = vec![UiInput::Hotkey];
+        hud.poll().unwrap();
+        let mut seen = Vec::new();
+        while let Some(Some(event)) = events.next().now_or_never() {
+            seen.push(event.unwrap());
+        }
+        assert_eq!(seen, expected);
+    }
+}
+
+#[test]
 fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
     let mut hud = Hud::new(TestSurfaces::default(), Events::default());
     let mut events = hud.events.stream();

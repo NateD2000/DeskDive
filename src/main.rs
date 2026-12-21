@@ -939,6 +939,13 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         let path = deskdive::audit::path().ok_or("Home directory unavailable")?;
         return Ok(deskdive::audit::show(&path, *last)?);
     }
+    #[cfg(windows)]
+    if matches!(cli.command, Some(Command::CopilotKey)) {
+        let dir = default_config_dir().ok_or("Home directory unavailable")?;
+        // One listener is enough; a second would start DeskDive twice.
+        let _claim = deskdive::control::claim::DesktopClaim::try_acquire(&dir.join("copilot-key"))?;
+        return Ok(deskdive::overlay::run_copilot_listener()?);
+    }
     if let Some(Command::Trust(action)) = &cli.command {
         let (config_path, app) = management_app_config(&cli)?;
         return Ok(deskdive::trust_advice::run(action, &config_path, &app).await?);

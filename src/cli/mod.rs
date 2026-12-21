@@ -97,6 +97,9 @@ pub enum Command {
         #[arg(long, default_value_t = 20)]
         last: usize,
     },
+    /// Wait for the Copilot key while DeskDive is closed, and start it.
+    #[cfg(windows)]
+    CopilotKey,
     /// Review AI trust suggestions for apps with no app_trust rule.
     #[command(subcommand)]
     Trust(TrustCommand),
