@@ -273,6 +273,7 @@ pub(super) fn destructive(label: &str) -> bool {
 /// placed on one side or the other.
 pub(super) fn acts_on_desktop(update: &Update) -> bool {
     match update {
+        _ if super::success::target(update).is_some() => false,
         Update::SemanticAction { .. } | Update::Block(_) => true,
         Update::Ready(action) => match action {
             Action::Move { .. }
