@@ -38,7 +38,7 @@ pub fn describe(controls: &[Control]) -> Option<String> {
     Some(text)
 }
 
-fn clean(name: &str) -> Option<String> {
+pub(crate) fn clean(name: &str) -> Option<String> {
     let name: String = name
         .chars()
         .map(|c| if c.is_control() || c == '|' { ' ' } else { c })

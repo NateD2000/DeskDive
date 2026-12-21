@@ -15,6 +15,7 @@ pub mod i18n;
 pub mod mcp;
 pub mod models;
 pub mod net_allow;
+pub mod ocr;
 pub mod overlay;
 pub mod recording;
 #[cfg(target_os = "linux")]

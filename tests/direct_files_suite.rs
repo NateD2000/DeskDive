@@ -99,6 +99,11 @@ async fn a_move_waits_for_confirm_and_a_bad_path_changes_nothing() {
     })
     .await
     .unwrap();
+    // Checked before anyone is asked: the destination already exists.
+    let taken = format!("{} -> {}", to.display(), home.join("New").display());
+    let refused = submit(&control, "move_file", taken).await;
+    assert!(matches!(refused, Ok(ResultMsg::Failed(_))), "{refused:?}");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
     let refused = submit(&control, "make_folder", r"C:\Windows\Temp\deskdive".into()).await;
     assert!(
         matches!(refused, Ok(ResultMsg::Failed(_))),
