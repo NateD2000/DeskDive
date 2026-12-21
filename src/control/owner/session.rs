@@ -253,6 +253,12 @@ impl Owner {
         self.status.state = state;
         self.status.review_id = None;
         if let Some(pending) = &self.pending {
+            // Cancelled, timed out or interrupted: any end other than a Confirm.
+            crate::audit::record(
+                "approval_not_given",
+                serde_json::json!({"session": self.status.session_id,
+                    "review": pending.prompt.review_id}),
+            );
             if let Some(lease) = pending.grant {
                 self.authority.release(lease.id);
             }
@@ -579,13 +585,20 @@ impl Owner {
             .map_or((0, HistoryDescriptor::NonSpatial), |p| {
                 (p.display_ref, p.descriptor)
             });
+        let disposition = step_disposition(result);
+        crate::audit::record(
+            "action",
+            serde_json::json!({"session": self.status.session_id, "turn": self.turn_id,
+                "action": step.action, "target": descriptor, "result": disposition,
+                "confirmed": step.confirmed, "dry_run": dry_run}),
+        );
         turn.steps.push(HistoryStep {
             version: HistoryVersion::V1,
             action: step.action,
             descriptor,
             display_ref,
             offset_ms,
-            disposition: step_disposition(result),
+            disposition,
             confirmed: step.confirmed,
             dry_run,
         });
@@ -779,7 +792,7 @@ impl Location {
     }
 }
 
-fn step_disposition(
+pub(super) fn step_disposition(
     result: &Result<ResultMsg, ControlError>,
 ) -> crate::telemetry::history::HistoryDisposition {
     use crate::telemetry::history::HistoryDisposition as D;

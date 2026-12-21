@@ -51,6 +51,13 @@ impl Billing {
     pub(in crate::models) fn reserve(&self) -> Result<(), ModelError> {
         if let Some(a) = &self.0 {
             a.meter.reserve(&a.route)?;
+            let stronger = escalated(&a.route);
+            let route = stronger.as_ref().unwrap_or(&a.route);
+            crate::audit::record(
+                "model_request",
+                json!({"provider": route.provider_name, "model": route.model,
+                    "role": format!("{:?}", route.role)}),
+            );
         }
         Ok(())
     }
@@ -76,10 +83,14 @@ impl Billing {
 
     pub(in crate::models) fn settle(&self, usage: &Usage) {
         if let Some(a) = &self.0 {
-            match escalated(&a.route) {
-                Some(route) => a.meter.settle(&route, usage),
-                None => a.meter.settle(&a.route, usage),
-            };
+            let stronger = escalated(&a.route);
+            let route = stronger.as_ref().unwrap_or(&a.route);
+            a.meter.settle(route, usage);
+            crate::audit::record(
+                "model_usage",
+                json!({"provider": route.provider_name, "model": route.model,
+                    "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}),
+            );
         }
     }
 

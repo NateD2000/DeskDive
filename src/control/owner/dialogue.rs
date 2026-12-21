@@ -680,6 +680,11 @@ impl Owner {
             }
             return;
         }
+        crate::audit::record(
+            "command",
+            serde_json::json!({"session": self.status.session_id, "from": format!("{origin:?}"),
+                "characters": text.chars().count()}),
+        );
         if let Some(intent) = RememberIntent::parse(&text) {
             let temporary = origin == CommandOrigin::CommittedSpeech
                 && self.voice_grant.is_none()
