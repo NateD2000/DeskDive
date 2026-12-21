@@ -96,6 +96,7 @@ fn audit_label(action: &crate::overlay::ReviewAction) -> &'static str {
         A::LaunchApp => "launch",
         A::OpenUrl => "open_url",
         A::FocusWindow => "focus",
+        A::File(_) => "file",
         A::Block { .. } => "block",
     }
 }

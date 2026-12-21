@@ -230,6 +230,9 @@ pub struct ControlSettings {
     /// Fork: log commands, model requests, approvals and actions to audit.log.
     /// `deskdive audit` checks it for changes.
     pub audit_trail: bool,
+    /// Fork: let the model move, copy and make folders directly inside the home
+    /// folder. Moves and copies always ask for Confirm.
+    pub direct_files: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +266,7 @@ impl Default for ControlSettings {
             turnover_brief: false,
             cost_meter: false,
             audit_trail: false,
+            direct_files: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }

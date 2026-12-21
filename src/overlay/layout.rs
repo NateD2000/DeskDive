@@ -131,6 +131,7 @@ fn review_text(
         LaunchApp => c.text(ReviewLaunchApp).into(),
         OpenUrl => c.text(ReviewOpenUrl).into(),
         FocusWindow => c.text(ReviewFocusWindow).into(),
+        File(label) => (*label).into(),
         Block { steps } => c.text(ReviewBlock).replace("{count}", &steps.to_string()),
     };
     if let Some(target) = d.target.as_deref().map(line).filter(|s| !s.is_empty()) {

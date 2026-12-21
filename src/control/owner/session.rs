@@ -714,6 +714,11 @@ impl Step {
             Update::Ready(Action::Text(_)) => A::Text,
             Update::Ready(Action::Wait(_)) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
+            Update::SemanticAction { intent, .. }
+                if crate::control::files::label(intent).is_some() =>
+            {
+                A::File
+            }
             Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,

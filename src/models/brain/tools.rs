@@ -203,7 +203,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            &format!(
+                "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.{}",
+                if crate::control::files::enabled() {
+                    crate::control::files::HELP
+                } else {
+                    ""
+                }
+            ),
             json!({
                 "intent":string,
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},

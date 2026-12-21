@@ -676,6 +676,8 @@ pub enum ReviewAction {
     LaunchApp,
     OpenUrl,
     FocusWindow,
+    /// Fork: a direct file action, by its English label.
+    File(&'static str),
     Block {
         steps: usize,
     },
@@ -732,6 +734,7 @@ impl ReviewDetails {
             ReviewAction::LaunchApp => "Launch application".into(),
             ReviewAction::OpenUrl => "Open URL".into(),
             ReviewAction::FocusWindow => "Focus window".into(),
+            ReviewAction::File(label) => (*label).into(),
             ReviewAction::Block { steps } => format!("Action block ({steps} steps)"),
         }
     }
