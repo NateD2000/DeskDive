@@ -12,6 +12,7 @@ use tokio::{
 pub mod block;
 mod canvas;
 pub mod claim;
+pub mod files;
 mod gate;
 mod instant;
 mod motion;
@@ -247,6 +248,7 @@ pub enum ResolvedStep {
     LaunchApp(String),
     OpenUrl(String),
     FocusWindow(String),
+    File(files::FileStep),
 }
 
 impl ResolvedAction {

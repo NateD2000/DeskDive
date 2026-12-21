@@ -63,6 +63,7 @@ pub enum HistoryAction {
     Inspect,
     Launch,
     Focus,
+    File,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -288,6 +288,14 @@ impl Work {
             },
             Update::Ready(Action::Text(text)) => ResolvedStep::Text(text.clone()),
             Update::SemanticAction { intent, target, .. } => {
+                if files::label(intent).is_some() {
+                    let step = files::plan(intent, target).map_err(ControlError::InvalidRequest)?;
+                    return Ok(ResolvedAction {
+                        observation_id: frame.observation_id,
+                        bounds: frame.bounds,
+                        step: ResolvedStep::File(step),
+                    });
+                }
                 match intent.to_ascii_lowercase().as_str() {
                     "open_url" => ResolvedStep::OpenUrl(target.clone()),
                     "launch_app" => ResolvedStep::LaunchApp(target.clone()),
@@ -514,6 +522,23 @@ impl Work {
                 target,
                 expected_effect,
             } => {
+                if files::label(&intent).is_some() {
+                    let step = match files::plan(&intent, &target) {
+                        Ok(step) => step,
+                        Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                    };
+                    let reason = step.done().to_owned();
+                    let run = tokio::task::spawn_blocking(move || step.run());
+                    return Ok(match run.await.map_err(std::io::Error::other).flatten() {
+                        // The file system already said so; no model check needed.
+                        Ok(()) => ResultMsg::Verified(Evidence {
+                            observation_id: id,
+                            verdict: Verdict::Confirmed { reason },
+                            elapsed: started_at.elapsed(),
+                        }),
+                        Err(error) => ResultMsg::Failed(format!("File action failed: {error}")),
+                    });
+                }
                 effect = expected_effect;
                 match intent.to_ascii_lowercase().as_str() {
                     "clipboard_paste" => {

@@ -350,7 +350,9 @@ pub(super) fn requires_review(update: &Update) -> bool {
             target,
             expected_effect,
         } => {
-            destructive(intent)
+            // A page could talk the model into a move or copy; a folder is harmless.
+            matches!(super::files::label(intent), Some("Move file" | "Copy file"))
+                || destructive(intent)
                 || shell(intent)
                 || shell(target)
                 || destructive(target)
@@ -474,6 +476,15 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
             target,
             expected_effect,
         } => {
+            if let Some(label) = super::files::label(intent) {
+                return std::sync::Arc::new(ReviewDetails {
+                    action: ReviewAction::File(label),
+                    target: Some(super::files::short(target)),
+                    application: None,
+                    display: None,
+                    effect: None,
+                });
+            }
             let action = match intent.to_ascii_lowercase().as_str() {
                 "clipboard_paste" | "paste" => ReviewAction::Paste { characters: None },
                 "launch_app" | "launch" => ReviewAction::LaunchApp,

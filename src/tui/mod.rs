@@ -1051,21 +1051,22 @@ impl Console {
             for (i, step) in record.steps.steps().iter().enumerate() {
                 use HistoryAction::*;
                 let action = match step.action {
-                    Move => K::ReviewMove,
-                    Click => K::ActivityClick,
-                    Drag => K::ReviewDrag,
-                    Scroll => K::ActivityScroll,
-                    Key => K::ActivityKey,
-                    Text => K::ActivityText,
-                    Wait => K::ActivityWait,
-                    Inspect => K::ActivityInspect,
-                    Launch => K::ActivityLaunch,
-                    Focus => K::ReviewFocusWindow,
+                    Move => t(K::ReviewMove),
+                    Click => t(K::ActivityClick),
+                    Drag => t(K::ReviewDrag),
+                    Scroll => t(K::ActivityScroll),
+                    Key => t(K::ActivityKey),
+                    Text => t(K::ActivityText),
+                    Wait => t(K::ActivityWait),
+                    Inspect => t(K::ActivityInspect),
+                    Launch => t(K::ActivityLaunch),
+                    Focus => t(K::ReviewFocusWindow),
+                    File => "File action",
                 };
                 let mut label = format!(
                     "{}. {}   {}   +{} ms",
                     i + 1,
-                    t(action),
+                    action,
                     t(outcome(step.disposition)),
                     step.offset_ms
                 );
