@@ -18,7 +18,7 @@ const KEEP: usize = 100;
 const MAX_STEPS: usize = 12;
 const MAX_TEXT: usize = 60;
 /// Share of words two requests must have in common to count as similar.
-const SIMILAR: f64 = 0.6;
+pub(super) const SIMILAR: f64 = 0.6;
 
 pub fn enable(file: Option<PathBuf>) {
     *FILE.lock().unwrap() = file;
@@ -65,7 +65,7 @@ pub(super) fn name(update: &Update) -> Option<String> {
     (!name.chars().any(char::is_control)).then_some(name)
 }
 
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     crate::config::memory::contains_sensitive_memory(text)
 }
 
@@ -79,7 +79,7 @@ fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn likeness(a: &str, b: &str) -> f64 {
+pub(super) fn likeness(a: &str, b: &str) -> f64 {
     let (a, b) = (words(a), words(b));
     let both = a.intersection(&b).count();
     let either = a.union(&b).count();

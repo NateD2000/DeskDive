@@ -110,6 +110,13 @@ pub enum Command {
     /// Record a task by doing it once. Needs enabled = true under [teach].
     #[command(subcommand)]
     Teach(TeachCommand),
+    /// Show how requests went this week and which ones keep coming back.
+    /// Needs control.task_reports = true.
+    Report {
+        /// The last so many days, instead of since Monday.
+        #[arg(long)]
+        days: Option<u64>,
+    },
     /// Save a request under a name, and optionally run it at a set time.
     #[command(subcommand)]
     Task(TaskCommand),

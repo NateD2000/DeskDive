@@ -758,6 +758,7 @@ impl Owner {
         }
         self.begin_turn();
         self.command_origin = Some(origin);
+        self.report_command = Some(text.clone());
         self.command_acted = false;
         let reply = match reply {
             Some(CommandReply::Accepted(tx)) => Some(tx),
@@ -1550,6 +1551,7 @@ impl Owner {
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
                     self.status.state = Running;
+                    self.report_command = Some(text.clone());
                     self.prepare_brain(BrainInput::Text(text), None);
                 }
                 return;

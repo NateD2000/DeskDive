@@ -70,6 +70,8 @@ async fn a_queue_goes_on_after_success_and_stops_when_paused() {
     let file = dir.path().join("tasks.json");
     saved::save(&file, "backup", "Copy my photos", None).unwrap();
     let _on = SWITCH.lock().await;
+    let reports = dir.path().join("reports.jsonl");
+    report::enable(Some(reports.clone()));
     saved::enable(Some(file));
     let io = Arc::new(Harness::default());
     let control = io.start().await;
@@ -93,5 +95,17 @@ async fn a_queue_goes_on_after_success_and_stops_when_paused() {
     control.resume().await.unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(texts(&io).len(), 2, "the third must not start by itself");
+    let ended: Vec<_> = report::read(&reports)
+        .into_iter()
+        .map(|r| (r.request, r.outcome))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("open mail".into(), CommandOutcome::Completed),
+            ("Copy my photos".into(), CommandOutcome::Cancelled),
+        ]
+    );
+    report::enable(None);
     saved::enable(None);
 }

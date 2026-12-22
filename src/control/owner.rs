@@ -160,6 +160,8 @@ pub(super) struct Owner {
     /// Fork (B4): the request being worked on and its steps that worked.
     experience_command: Option<String>,
     experience_steps: Vec<String>,
+    /// Fork (O12): the request a report will be about.
+    report_command: Option<String>,
     /// Fork (B10): requests from the bar that wait for the one running now.
     queue: std::collections::VecDeque<String>,
 }
@@ -277,6 +279,7 @@ impl Owner {
             phone_note: None,
             experience_command: None,
             experience_steps: Vec::new(),
+            report_command: None,
             queue: Default::default(),
         }
     }
