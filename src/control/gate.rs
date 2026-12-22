@@ -274,6 +274,8 @@ pub(super) fn destructive(label: &str) -> bool {
 pub(super) fn acts_on_desktop(update: &Update) -> bool {
     match update {
         _ if super::success::target(update).is_some() => false,
+        // It writes a note; nothing runs until the user starts it.
+        _ if super::handoff::target(update).is_some() => false,
         Update::SemanticAction { .. } | Update::Block(_) => true,
         Update::Ready(action) => match action {
             Action::Move { .. }
@@ -307,6 +309,12 @@ pub(super) fn editable(observation: &Observation) -> bool {
         .as_ref()
         .and_then(|window| window.editable)
         == Some(true)
+}
+
+/// Control, invisible and text-reversing characters could disguise text on a card.
+pub(super) fn disguises(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 fn has_control_key(text: &str) -> bool {

@@ -15,6 +15,7 @@ pub mod claim;
 pub mod experience;
 pub mod files;
 mod gate;
+pub mod handoff;
 mod instant;
 mod motion;
 mod native;

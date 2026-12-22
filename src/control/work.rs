@@ -511,6 +511,29 @@ impl Work {
                 Err(reason) => ResultMsg::Failed(format!("Check failed: {reason}")),
             });
         }
+        if let Some(task) = handoff::target(&update) {
+            let started_at = Instant::now();
+            if matches!(
+                self.ctx.execution_mode,
+                ExecutionMode::Guide | ExecutionMode::DryRun
+            ) {
+                return Ok(ResultMsg::Failed("Nothing is written in this mode".into()));
+            }
+            return Ok(match handoff::save(task) {
+                Ok(()) => ResultMsg::Verified(Evidence {
+                    observation_id: self
+                        .last
+                        .as_ref()
+                        .map(|o| o.observation_id)
+                        .unwrap_or_default(),
+                    verdict: Verdict::Confirmed {
+                        reason: "Written, not started. Tell the user to run \"deskdive handoff\" in a terminal.".into(),
+                    },
+                    elapsed: started_at.elapsed(),
+                }),
+                Err(reason) => ResultMsg::Failed(reason),
+            });
+        }
         if gate::acts_on_desktop(&update) {
             let permitted = if pin.is_some() || self.waived {
                 ExecutionMode::StepConfirm

@@ -136,6 +136,16 @@ the model only says it could not do something, the next request still starts.
 Tasks are kept in `tasks.json`
 beside this file. `deskdive task list` and `task delete` manage them.
 
+## Claude Code handoff (fork, off by default)
+
+With `claude_handoff = true` under `[control]`, DeskDive can write a task down for
+Claude Code when a script suits it better than clicking. It saves the text as
+`handoff.md` beside this file and starts nothing. Run `deskdive handoff` in the
+folder the work belongs in: it shows the full text, asks, and then opens Claude
+Code with it, under Claude Code's own permissions. Text that looks like it holds a
+password is refused. A new handoff replaces the old one. For the way back, give
+Claude Code DeskDive's tools with `deskdive mcp`.
+
 ## Task reports (fork, off by default)
 
 With `task_reports = true` under `[control]`, DeskDive adds one line per request

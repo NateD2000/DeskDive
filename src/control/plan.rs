@@ -45,10 +45,7 @@ pub(super) fn parse(target: &str) -> Result<Vec<String>, String> {
             let (verb, rest) = line.split_once(':').ok_or("Expected \"action: target\"")?;
             let (verb, rest) = (verb.trim().to_ascii_lowercase(), rest.trim());
             // Such characters could disguise a step on the card.
-            let odd = rest.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-            });
+            let odd = rest.chars().any(super::gate::disguises);
             if rest.is_empty() || odd {
                 return Err("Each step needs a plain target");
             }

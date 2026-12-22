@@ -775,6 +775,7 @@ impl Step {
             Update::Ready(Action::Wait(_)) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
             _ if crate::control::success::target(update).is_some() => A::Inspect,
+            _ if crate::control::handoff::target(update).is_some() => A::File,
             Update::SemanticAction { intent, .. }
                 if crate::control::files::label(intent).is_some() =>
             {
