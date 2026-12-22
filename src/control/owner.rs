@@ -160,6 +160,8 @@ pub(super) struct Owner {
     /// Fork (B4): the request being worked on and its steps that worked.
     experience_command: Option<String>,
     experience_steps: Vec<String>,
+    /// Fork (B10): requests from the bar that wait for the one running now.
+    queue: std::collections::VecDeque<String>,
 }
 
 impl Owner {
@@ -275,6 +277,7 @@ impl Owner {
             phone_note: None,
             experience_command: None,
             experience_steps: Vec::new(),
+            queue: Default::default(),
         }
     }
 
@@ -314,6 +317,15 @@ impl Owner {
             // the idle check and registration of the receiver wakeup.
             let feedback_wakeup = self.dialogue.as_ref().and_then(Dialogue::feedback_wakeup);
             let draining_audio = self.finish_if_idle().await;
+            if !self.queue.is_empty()
+                && matches!(self.status.state, Ready | Listening)
+                && self.turn.is_none()
+                && self.job.is_none()
+                && self.pending.is_none()
+            {
+                let rest = std::mem::take(&mut self.queue);
+                self.run_queue(rest).await;
+            }
             if state != self.status.state {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
@@ -699,8 +711,12 @@ impl Owner {
                             }
                             Some(Err(error)) => self.report_error(error),
                             None => {
-                                let text = super::saved::expand(&text).unwrap_or(text);
-                                self.command(CommandOrigin::LocalText, text, None).await;
+                                if let Some(items) = super::saved::queue(&text) {
+                                    self.run_queue(items.into()).await;
+                                } else {
+                                    let text = super::saved::expand(&text).unwrap_or(text);
+                                    self.command(CommandOrigin::LocalText, text, None).await;
+                                }
                             }
                         },
                         Err(error) => self.report_error(error),

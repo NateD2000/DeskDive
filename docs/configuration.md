@@ -127,7 +127,13 @@ Type or say `run morning mail` in the bar to start one. A task with a time start
 by itself while `deskdive run` is open, DeskDive is not paused or busy, and the
 computer has had no input for a minute. If that takes more than 30 minutes, it
 waits for its next day. Every step follows your usual Confirm rules, so a step
-that needs one pauses DeskDive if nobody answers. Tasks are kept in `tasks.json`
+that needs one pauses DeskDive if nobody answers.
+
+The same switch allows a queue: `queue: open my inbox; run backup; close Notepad`
+does them in order. It stops when a request fails, needs a Confirm that does not
+come, or you pause, stop or type something else. "Fails" means a step failed; if
+the model only says it could not do something, the next request still starts.
+Tasks are kept in `tasks.json`
 beside this file. `deskdive task list` and `task delete` manage them.
 
 ## Phone approval (fork, off by default)
