@@ -248,6 +248,9 @@ pub struct ControlSettings {
     /// Fork: remember the steps of requests that finished well and show the model
     /// the closest one as a hint. Kept in experience.jsonl; delete it to forget.
     pub experience_memory: bool,
+    /// Fork: requests saved in tasks.json, started by "run <name>" in the bar
+    /// or at a set time while DeskDive is open. See deskdive task.
+    pub saved_tasks: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -285,6 +288,7 @@ impl Default for ControlSettings {
             plan_preview: false,
             success_checks: false,
             experience_memory: false,
+            saved_tasks: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }

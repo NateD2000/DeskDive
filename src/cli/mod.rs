@@ -110,6 +110,9 @@ pub enum Command {
     /// Record a task by doing it once. Needs enabled = true under [teach].
     #[command(subcommand)]
     Teach(TeachCommand),
+    /// Save a request under a name, and optionally run it at a set time.
+    #[command(subcommand)]
+    Task(TaskCommand),
     /// Run a task you taught. Every step still follows your Confirm rules.
     #[command(subcommand)]
     Recipe(RecipeCommand),
@@ -390,6 +393,23 @@ pub enum RemoteCommand {
     Status,
     /// Print the relay token, only into a pipe: deskdive remote token | npx wrangler secret put DEVICE_TOKEN
     Token,
+}
+
+#[derive(Subcommand)]
+pub enum TaskCommand {
+    /// Save or replace a task. Say "run NAME" in the bar to start it.
+    Save {
+        name: String,
+        request: String,
+        /// When to start it, such as "daily 09:00", "weekdays 08:30" or
+        /// "mon,thu 17:00". Needs DeskDive open and the computer idle.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// List saved tasks.
+    List,
+    /// Delete a task.
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]

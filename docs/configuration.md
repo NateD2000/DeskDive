@@ -116,6 +116,20 @@ up on can be kept too. With `motor = "direct"` clicks are saved as screen positi
 which makes the hints weak when windows move.
 Delete the file to forget everything.
 
+## Saved tasks (fork, off by default)
+
+With `saved_tasks = true` under `[control]`, a request can be saved under a name:
+
+    deskdive task save "morning mail" "Open Gmail and read me the unread subjects"
+    deskdive task save backup "Copy my photos to drive D" --at "weekdays 17:30"
+
+Type or say `run morning mail` in the bar to start one. A task with a time starts
+by itself while `deskdive run` is open, DeskDive is not paused or busy, and the
+computer has had no input for a minute. If that takes more than 30 minutes, it
+waits for its next day. Every step follows your usual Confirm rules, so a step
+that needs one pauses DeskDive if nobody answers. Tasks are kept in `tasks.json`
+beside this file. `deskdive task list` and `task delete` manage them.
+
 ## Phone approval (fork, off by default)
 
 Approve some reviews from your phone while away from the desk. See
