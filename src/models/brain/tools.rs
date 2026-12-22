@@ -204,7 +204,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function(
             "semantic_action",
             &format!(
-                "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.{}{}{}",
+                "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.{}{}{}{}",
                 if crate::control::files::enabled() {
                     crate::control::files::HELP
                 } else {
@@ -217,6 +217,11 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
                 },
                 if crate::control::success::enabled() {
                     crate::control::success::HELP
+                } else {
+                    ""
+                },
+                if crate::control::handoff::enabled() {
+                    crate::control::handoff::HELP
                 } else {
                     ""
                 }

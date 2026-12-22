@@ -87,10 +87,7 @@ fn checked(text: &str) -> Result<PathBuf, String> {
     // A colon after the drive names a hidden data stream. Windows drops
     // trailing dots and spaces, so such a name is not the one shown.
     // Invisible and text-reversing characters could disguise a name on the pill.
-    let odd = text.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    })
+    let odd = text.chars().any(super::gate::disguises)
         || cfg!(windows) && text.chars().skip(2).any(|c| c == ':')
         || path.components().any(|c| match c {
             Component::ParentDir => true,

@@ -110,6 +110,9 @@ pub enum Command {
     /// Record a task by doing it once. Needs enabled = true under [teach].
     #[command(subcommand)]
     Teach(TeachCommand),
+    /// Read the task DeskDive wrote for Claude Code and start it if you agree.
+    /// Needs control.claude_handoff = true.
+    Handoff,
     /// Show how requests went this week and which ones keep coming back.
     /// Needs control.task_reports = true.
     Report {

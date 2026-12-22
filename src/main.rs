@@ -294,6 +294,7 @@ async fn launch(
             .then(|| root.join("experience.jsonl")),
     );
     deskdive::control::report::enable(app.control.task_reports.then(|| root.join("reports.jsonl")));
+    deskdive::control::handoff::enable(app.control.claude_handoff.then(|| root.join("handoff.md")));
     deskdive::control::saved::enable(app.control.saved_tasks.then(|| root.join("tasks.json")));
     // Recipes end with a check, and it only looks.
     deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
@@ -960,6 +961,9 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             result
         }?);
     }
+    if matches!(cli.command, Some(Command::Handoff)) {
+        return Ok(hand_off()?);
+    }
     if let Some(Command::Report { days }) = &cli.command {
         use deskdive::control::report;
         let (_, app) = management_app_config(&cli)?;
@@ -1241,6 +1245,34 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         panel.await?;
     }
     result
+}
+
+/// Shows the exact text and starts Claude Code only on a typed yes. Claude Code
+/// opens as usual, with its own permission prompts.
+fn hand_off() -> Result<(), String> {
+    use deskdive::control::handoff;
+    let file = deskdive::config::default_config_dir()
+        .ok_or("Home directory unavailable")?
+        .join("handoff.md");
+    let task = handoff::load(&file)?;
+    let folder = std::env::current_dir().map_err(|e| e.to_string())?;
+    println!("DeskDive wrote this task for Claude Code:\n\n{task}\n");
+    println!("Claude Code will start in {}.", folder.display());
+    print!("Start it? [y/N]: ");
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("Not started.");
+        return Ok(());
+    }
+    std::process::Command::new("claude")
+        .arg(handoff::prompt(&task))
+        .status()
+        .map(|_| ())
+        .map_err(|e| format!("Could not start Claude Code: {e}"))
 }
 
 fn saved_task(action: &TaskCommand, on: bool) -> Result<(), String> {
