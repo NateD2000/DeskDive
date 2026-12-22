@@ -19,6 +19,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod recording;
 pub mod remote;
+pub mod screenshots;
 #[cfg(target_os = "linux")]
 pub mod session;
 pub mod teach;

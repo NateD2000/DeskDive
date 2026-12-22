@@ -11,18 +11,15 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
 use url::Url;
 
 use super::{
     Ctx, Input, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Observation, Output,
     ProfileConfig, Target, cancellable, telemetry, valid_point,
 };
-use crate::desktop::{NormPoint, PointerState};
-use crate::models::TimedPointerState;
+use crate::desktop::{MouseButton, NormPoint, PointerState};
+use crate::models::{TimedPointerState, brain::transport::dial_ws};
 use wire::{Actions, Config, Reply, Request, Socket, Status, VERSION, View};
 
 type Sender = mpsc::Sender<Result<MotorEvent, ModelError>>;
@@ -112,11 +109,7 @@ impl Dexter {
         if let Some(auth) = &self.auth {
             request.headers_mut().insert("authorization", auth.clone());
         }
-        // Don't hold a short instruction or acknowledgement behind a video frame.
-        let (ws, _) = connect_async_with_config(request, None, true)
-            .await
-            .map_err(|_| ModelError::Transport("Cannot connect to VLA".into()))?;
-        let mut socket = Socket(ws);
+        let mut socket = Socket(dial_ws(request).await?);
         socket
             .send(Request::Config {
                 protocol_version: VERSION,
@@ -179,8 +172,7 @@ impl Dexter {
         {
             return Err(ModelError::Config("Invalid v106 session ID".into()));
         }
-        let locate = matches!(goal, MotorGoal::Locate { .. });
-        let text = instruction(goal)?;
+        let text = instruction(&goal)?;
         let start = async {
             let Some(first) = observations.next().await else {
                 return Ok(None);
@@ -225,7 +217,7 @@ impl Dexter {
                 (first, jpeg),
                 observations,
                 tx,
-                locate,
+                goal,
             )
             .await
         };
@@ -328,11 +320,11 @@ async fn begin_session(socket: &mut Socket, sid: &str) -> Result<(), ModelError>
     Ok(())
 }
 
-fn instruction(goal: MotorGoal) -> Result<String, ModelError> {
-    fn target(t: Target) -> Result<String, ModelError> {
+fn instruction(goal: &MotorGoal) -> Result<String, ModelError> {
+    fn target(t: &Target) -> Result<String, ModelError> {
         match t {
-            Target::Query(s) if !s.trim().is_empty() => Ok(s),
-            Target::Point(p) if valid_point(p) => {
+            Target::Query(s) if !s.trim().is_empty() => Ok(s.clone()),
+            Target::Point(p) if valid_point(*p) => {
                 Ok(format!("normalized point ({}, {})", p.x, p.y))
             }
             _ => Err(ModelError::Config("Invalid VLA target".into())),
@@ -341,6 +333,9 @@ fn instruction(goal: MotorGoal) -> Result<String, ModelError> {
     Ok(match goal {
         MotorGoal::Locate { query } => format!("Locate {}", target(query)?),
         MotorGoal::Move { query } => format!("Move the pointer to {}", target(query)?),
+        MotorGoal::Click { count: 0, .. } => {
+            return Err(ModelError::Config("Invalid VLA click count".into()));
+        }
         MotorGoal::Click {
             query,
             button,
@@ -395,8 +390,16 @@ async fn play(
     (first, jpeg): (Observation, Vec<u8>),
     observations: Input<Observation>,
     tx: &Sender,
-    locate: bool,
+    goal: MotorGoal,
 ) -> Result<MotorStatus, ModelError> {
+    let locate = matches!(goal, MotorGoal::Locate { .. });
+    let required = match goal {
+        MotorGoal::Click { button, count, .. } => Some((button, count)),
+        MotorGoal::Drag { .. } => Some((MouseButton::Left, 1)),
+        _ => None,
+    };
+    let mut held = false;
+    let mut releases = 0;
     let origin = first.captured_at;
     let mut last_capture = origin;
     let bounds = first.bounds;
@@ -457,6 +460,23 @@ async fn play(
                         if matches!(action.step_status, Some(Status::Impossible)) {
                             return Ok(MotorStatus::TargetNotFound);
                         }
+                        // Count proposed pairs across bursts. Control counts only applied releases.
+                        if let Some((button, count)) = required {
+                            for row in &states {
+                                let down = match button {
+                                    MouseButton::Left => row.state.left,
+                                    MouseButton::Right => row.state.right,
+                                    MouseButton::Middle => false,
+                                };
+                                if held && !down {
+                                    releases += 1;
+                                    if releases == count {
+                                        break;
+                                    }
+                                }
+                                held = down;
+                            }
+                        }
                         // Inspect is read-only. A completed step supplies its endpoint
                         // on the original frame, never button or wheel events.
                         let event = if locate {
@@ -469,8 +489,10 @@ async fn play(
                         };
                         tx.send(Ok(event))
                             .await.map_err(|_| ModelError::Cancelled)?;
-                        if matches!(action.step_status, Some(Status::Complete)) {
-                            return Ok(MotorStatus::Completed);
+                        if matches!(action.step_status, Some(Status::Complete))
+                            || required.is_some_and(|(_, count)| releases == count)
+                        {
+                            break;
                         }
                     }
                     _ => return Err(ModelError::Protocol("Expected obs_ack or actions".into())),
@@ -502,6 +524,11 @@ async fn play(
                 eof = locate;
             }
         }
+    }
+    if required.is_some_and(|(_, count)| releases != count) {
+        return Err(ModelError::Protocol(
+            "Incomplete VLA button trajectory".into(),
+        ));
     }
     Ok(MotorStatus::Completed)
 }

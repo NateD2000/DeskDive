@@ -51,6 +51,26 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
+    media_resolution: Option<&'static str>,
+}
+
+/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
+fn media_resolution(detail: &str) -> Option<&'static str> {
+    match detail {
+        "low" => Some("MEDIA_RESOLUTION_LOW"),
+        "high" => Some("MEDIA_RESOLUTION_HIGH"),
+        _ => None,
+    }
+}
+
+impl GeminiLive {
+    fn generation_config(&self) -> Value {
+        let mut config = json!({"responseModalities":["AUDIO"]});
+        if let Some(resolution) = self.media_resolution {
+            config["mediaResolution"] = json!(resolution);
+        }
+        config
+    }
 }
 
 impl Live {
@@ -58,13 +78,19 @@ impl Live {
         profile: &ProfileConfig,
         key: Option<&str>,
     ) -> Result<Self, ModelError> {
-        Self::with_motor(profile, key, MotorMode::Unspecified)
+        Self::with_motor(
+            profile,
+            key,
+            MotorMode::Unspecified,
+            media::Vision::default(),
+        )
     }
 
     pub(in crate::models) fn with_motor(
         profile: &ProfileConfig,
         key: Option<&str>,
         motor: MotorMode,
+        vision: media::Vision,
     ) -> Result<Self, ModelError> {
         let (url, model) = route(profile)?;
         let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
@@ -74,6 +100,7 @@ impl Live {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
+            media_resolution: media_resolution(&vision.image_detail),
         };
         Ok(Self::with_wire(
             transport,
@@ -101,7 +128,7 @@ impl InteractiveWire for GeminiLive {
     ) -> BoxFuture<'a, Result<(), ModelError>> {
         Box::pin(async move {
             let mut setup = json!({
-                "model":self.model, "generationConfig":{"responseModalities":["AUDIO"]},
+                "model":self.model, "generationConfig":self.generation_config(),
                 "inputAudioTranscription":{}, "outputAudioTranscription":{}
             });
             if let Some(tools) = tools {
@@ -181,11 +208,14 @@ impl InteractiveWire for GeminiLive {
                     .map(|call| ToolCall {
                         id: call["id"].as_str().unwrap_or_default().into(),
                         name: call["name"].as_str().unwrap_or_default().into(),
-                        args: Ok(call
-                            .get("args")
-                            .filter(|v| !v.is_null())
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))),
+                        args: Ok(if call["name"] == "save_screenshot" {
+                            call["args"].clone()
+                        } else {
+                            call.get("args")
+                                .filter(|v| !v.is_null())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                        }),
                     })
                     .collect(),
             ));
@@ -332,7 +362,8 @@ mod tests {
                 ExecutionMode::DryRun,
                 ExecutionMode::Guide,
             ] {
-                let decls = gemini_declarations(history::declarations_for_mode(motor, mode, true));
+                let decls =
+                    gemini_declarations(history::declarations_for_mode(motor, mode, true, true));
                 assert!(!decls.is_empty());
                 for decl in &decls {
                     assert!(
@@ -375,6 +406,7 @@ mod tests {
         let mut wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
+            media_resolution: None,
         };
         let events = wire
             .decode(
@@ -397,6 +429,30 @@ mod tests {
                 assert_eq!(calls[0].args.as_ref().unwrap(), &json!({}));
             }
             _ => panic!("expected tool call event"),
+        }
+    }
+
+    #[test]
+    fn vision_detail_sets_media_resolution_only_when_low_or_high() {
+        let wire = |detail: &str| GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: false,
+            media_resolution: media_resolution(detail),
+        };
+        assert_eq!(
+            wire("high").generation_config(),
+            json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"})
+        );
+        assert_eq!(
+            wire("low").generation_config()["mediaResolution"],
+            "MEDIA_RESOLUTION_LOW"
+        );
+        for detail in ["auto", "original"] {
+            assert_eq!(
+                wire(detail).generation_config(),
+                json!({"responseModalities":["AUDIO"]}),
+                "{detail}"
+            );
         }
     }
 }

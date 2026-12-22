@@ -52,10 +52,24 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
+    fn button_at(
+        &self,
+        button: MouseButton,
+        pressed: bool,
+        _point: (i32, i32),
+    ) -> Result<(), DesktopError> {
+        self.button(button, pressed)
+    }
     fn click_count(&self, _count: u8) {}
     fn wheel(&self, delta: i32) -> Result<(), DesktopError>;
-    fn before_key(&self, _key: &str, _pressed: bool) -> Result<(), DesktopError> {
-        Ok(())
+    fn before_key_down(
+        &self,
+        _key: &str,
+        _held: &[String],
+        _token: &CancellationToken,
+        _interrupted: &CancellationToken,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send {
+        async { Ok(()) }
     }
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError>;
     fn paste_chord(&self) -> Vec<String> {
@@ -67,6 +81,14 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     }
     fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+        None
+    }
+    fn text_entry_evidence(
+        &self,
+    ) -> impl Future<Output = Result<TextEntryEvidence, DesktopError>> + Send {
+        async { Ok(TextEntryEvidence::Unavailable) }
+    }
     fn caps(&self) -> Capabilities;
     fn capture_backend(&self) -> Option<&'static str> {
         None
@@ -321,17 +343,26 @@ impl<D: Driver> Action<'_, D> {
     }
 
     fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
-        if pressed && let Held::Key(key) = &input {
-            self.check()?;
-            self.driver.before_key(key, true)?;
-        }
+        self.set_at(input, pressed, None)
+    }
+
+    fn set_at(
+        &self,
+        input: Held,
+        pressed: bool,
+        point: Option<(i32, i32)>,
+    ) -> Result<(), DesktopError> {
+        let send = || match (&input, point) {
+            (Held::Button(button), Some(point)) => self.driver.button_at(*button, pressed, point),
+            _ => input.send(self.driver, pressed),
+        };
         let mut held = self.driver.core().held.lock().unwrap();
         self.check()?;
         if pressed {
             if held.contains(&input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
             }
-            let result = input.send(self.driver, true);
+            let result = send();
             if result.is_ok()
                 || matches!(&input, Held::Key(key) if self.driver.key_needs_release(key))
             {
@@ -339,7 +370,7 @@ impl<D: Driver> Action<'_, D> {
             }
             result?;
         } else {
-            input.send(self.driver, false)?;
+            send()?;
             held.retain(|v| v != &input);
         }
         Ok(())
@@ -510,9 +541,9 @@ impl<D: Driver> Action<'_, D> {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
                 self.glide_to(id, from, &monitors).await?;
-                self.set(Held::Button(*button), true)?;
+                self.set_at(Held::Button(*button), true, Some(from))?;
                 self.travel(id, from, to, &monitors).await?;
-                self.set(Held::Button(*button), false)?;
+                self.set_at(Held::Button(*button), false, Some(to))?;
             }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
@@ -537,7 +568,11 @@ impl<D: Driver> Action<'_, D> {
                 if chord.is_empty() || chord.iter().any(String::is_empty) {
                     return Err(DesktopError::InvalidInput("chord".into()));
                 }
-                for key in chord {
+                for (index, key) in chord.iter().enumerate() {
+                    // Earlier keys can move focus. Probe outside the held-input lock.
+                    self.driver
+                        .before_key_down(key, &chord[..index], &self.token, &self.interrupted)
+                        .await?;
                     self.set(Held::Key(key.clone()), true)?;
                     tokio::task::yield_now().await;
                 }
@@ -625,6 +660,14 @@ impl<D: Driver> DesktopBackend for D {
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         self.input_events()
+    }
+
+    fn review_scroll_owner(&self, event: &InputEvent) -> Option<u64> {
+        Driver::review_scroll_owner(self, event)
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(Driver::text_entry_evidence(self))
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
@@ -740,5 +783,99 @@ mod tests {
         driver.release_all_inputs().await.unwrap();
         assert!(!driver.modifier_down.load(Ordering::Relaxed));
         driver.release_all_inputs().await.unwrap();
+    }
+
+    type ButtonEvent = (&'static str, MouseButton, bool, Option<(i32, i32)>);
+
+    #[derive(Clone, Default)]
+    struct RecordedDrag {
+        desktop: FakeDesktop,
+        events: Arc<Mutex<Vec<ButtonEvent>>>,
+    }
+
+    impl Driver for RecordedDrag {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.desktop.capture(bounds)
+        }
+        fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+            Ok(None)
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            Ok(None)
+        }
+        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            Ok(())
+        }
+        fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("button", button, pressed, None));
+            Ok(())
+        }
+        fn button_at(
+            &self,
+            button: MouseButton,
+            pressed: bool,
+            point: (i32, i32),
+        ) -> Result<(), DesktopError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("button_at", button, pressed, Some(point)));
+            Ok(())
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn drag_posts_button_down_and_up_at_the_resolved_endpoints() {
+        let driver = RecordedDrag::default();
+        let frame = driver.observe(CaptureRequest::default()).await.unwrap();
+        let from = (120, 80);
+        let to = (420, 260);
+        let drag = Primitive::Drag {
+            from: NormPoint {
+                x: from.0 as f64 / frame.bounds.width as f64,
+                y: from.1 as f64 / frame.bounds.height as f64,
+            },
+            to: NormPoint {
+                x: to.0 as f64 / frame.bounds.width as f64,
+                y: to.1 as f64 / frame.bounds.height as f64,
+            },
+            button: MouseButton::Left,
+        };
+        driver
+            .apply(frame.observation_id, drag, CancellationToken::new())
+            .await
+            .unwrap();
+        let events = driver.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                ("button_at", MouseButton::Left, true, Some(from)),
+                ("button_at", MouseButton::Left, false, Some(to)),
+            ]
+        );
     }
 }

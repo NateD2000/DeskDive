@@ -15,6 +15,8 @@ pub enum HostKind {
     #[value(name = "opencode", alias = "open-code")]
     OpenCode,
     Cursor,
+    #[value(alias = "agy")]
+    Antigravity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -35,6 +37,7 @@ impl HostKind {
                 Self::Codex => ".codex/config.toml",
                 Self::OpenCode => ".config/opencode/opencode.json",
                 Self::Cursor => ".cursor/mcp.json",
+                Self::Antigravity => ".gemini/config/mcp_config.json",
             }))
     }
 }
@@ -68,7 +71,7 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
     let next = match host {
         HostKind::Codex => edit_toml(original.as_deref().unwrap_or(""), binary)?,
         HostKind::OpenCode => edit_opencode_json(original.as_deref().unwrap_or("{}"), binary)?,
-        HostKind::ClaudeCode | HostKind::Cursor => {
+        HostKind::ClaudeCode | HostKind::Cursor | HostKind::Antigravity => {
             edit_json(original.as_deref().unwrap_or("{}"), "mcpServers", binary)?
         }
     };

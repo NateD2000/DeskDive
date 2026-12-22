@@ -24,6 +24,7 @@ use crate::{
             history::{HttpEpoch, declarations_for_mode},
             media, ollama,
             tools::{self, FinishOnSuccess, Scene},
+            trace,
             transport::{
                 AttemptError, Events, Records, Recovery, Transport, invalid_response, output,
             },
@@ -73,6 +74,7 @@ impl<'a> BoundedWire<'a> {
         let (permit, records) = timeout_at(deadline, async {
             let permit = billing.reserve_http().await?;
             ctx.check_budget()?;
+            trace::http_request();
             Ok::<_, AttemptError>((permit, Records::attempt(request()).await?))
         })
         .await
@@ -186,6 +188,7 @@ pub(in crate::models) struct Settings {
     vision: Vision,
     timeout_secs: Option<u64>,
     blocks: bool,
+    still: bool,
     billing: Billing,
     usage: UsageMeter,
 }
@@ -309,6 +312,7 @@ impl<C: Codec> Client<C> {
                 vision: vision.validate()?,
                 timeout_secs: profile.timeout_secs,
                 blocks: false,
+                still: false,
                 billing: Billing::default(),
                 usage: UsageMeter::default(),
             },
@@ -349,7 +353,7 @@ impl<C: Codec> Client<C> {
             escalated = swapped;
             cfg = &escalated;
         }
-        let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks);
+        let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still);
         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
             tools::allow_finish_on_success(&mut tools);
         }
@@ -447,12 +451,24 @@ impl<C: Codec> Client<C> {
                 return Err(invalid_response());
             }
             turn.extend(reply.items);
-            match history
-                .epoch
-                .batch(config.motor, reply.calls.iter(), C::CHAT, config.blocks)
-            {
+            match history.epoch.batch(
+                config.motor,
+                reply.calls.iter(),
+                C::CHAT,
+                config.blocks,
+                config.still,
+            ) {
                 Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
                 Err(batch) => {
+                    // A malformed export may contain a path. Never echo or persist
+                    // its raw arguments in a correction request.
+                    if reply
+                        .calls
+                        .iter()
+                        .any(|call| call.name == "save_screenshot")
+                    {
+                        return Err(batch.error);
+                    }
                     recovery.retry(batch.error)?;
                     let answers = reply
                         .calls
@@ -508,7 +524,8 @@ impl<C: Codec> Brain for Client<C> {
     }
 
     fn open(&self, mut ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        let client = self.clone();
+        let mut client = self.clone();
+        client.config.still = crate::models::brain::still_enabled();
         output(ctx.clone(), move |events| async move {
             let session = client
                 .sessions
@@ -539,7 +556,9 @@ impl<C: Codec> Brain for Client<C> {
                 }
                 ctx.memory.snapshot = None;
                 let mut turn = match item {
-                    BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => continue,
+                    BrainInput::FlushEpoch { .. }
+                    | BrainInput::RotateEpoch(_)
+                    | BrainInput::Pointing { .. } => continue,
                     BrainInput::Observation {
                         observation,
                         scene_revision,
