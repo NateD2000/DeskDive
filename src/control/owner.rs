@@ -698,7 +698,10 @@ impl Owner {
                                 let _ = self.events.send(SessionEvent::State(self.status.state));
                             }
                             Some(Err(error)) => self.report_error(error),
-                            None => self.command(CommandOrigin::LocalText, text, None).await,
+                            None => {
+                                let text = super::saved::expand(&text).unwrap_or(text);
+                                self.command(CommandOrigin::LocalText, text, None).await;
+                            }
                         },
                         Err(error) => self.report_error(error),
                     }

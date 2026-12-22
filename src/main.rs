@@ -8,10 +8,10 @@ use clap::Parser;
 use deskdive::{
     audio, bench,
     cli::{
-        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
-        dispatch_credentials, dispatch_management, dispatch_provider, dispatch_record,
-        dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output, machine_error,
-        print_result_localized,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, TaskCommand, bare_command,
+        dispatch_config, dispatch_credentials, dispatch_management, dispatch_provider,
+        dispatch_record, dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output,
+        machine_error, print_result_localized,
     },
     config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
@@ -293,6 +293,7 @@ async fn launch(
             .experience_memory
             .then(|| root.join("experience.jsonl")),
     );
+    deskdive::control::saved::enable(app.control.saved_tasks.then(|| root.join("tasks.json")));
     // Recipes end with a check, and it only looks.
     deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
     deskdive::teach::enable(app.teach.enabled);
@@ -958,6 +959,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             result
         }?);
     }
+    if let Some(Command::Task(action)) = &cli.command {
+        let (_, app) = management_app_config(&cli)?;
+        return Ok(saved_task(action, app.control.saved_tasks)?);
+    }
     if let Some(Command::Recipe(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
         let result = deskdive::teach::recipes(action, &app).await;
@@ -1179,6 +1184,8 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 }
                 #[cfg(not(windows))]
                 let _ = text_only;
+                #[cfg(windows)]
+                deskdive::control::saved::spawn(host.unwrap().control().clone());
                 interactive::run(host.unwrap().control(), prompt).await?;
             }
             Command::Bench { output, .. } => {
@@ -1222,6 +1229,30 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         panel.await?;
     }
     result
+}
+
+fn saved_task(action: &TaskCommand, on: bool) -> Result<(), String> {
+    use deskdive::control::saved;
+    let file = deskdive::config::default_config_dir()
+        .ok_or("Home directory unavailable")?
+        .join("tasks.json");
+    match action {
+        TaskCommand::Save { name, request, at } => {
+            let name = saved::save(&file, name, request, at.as_deref())?;
+            println!("Saved. Say \"run {name}\" in the bar to start it.");
+        }
+        TaskCommand::List => {
+            for (name, task) in saved::load(&file)? {
+                let at = task.at.as_deref().unwrap_or("no set time");
+                println!("{name}  ({at})  {}", task.request);
+            }
+        }
+        TaskCommand::Delete { name } => println!("Deleted {}.", saved::delete(&file, name)?),
+    }
+    if !on {
+        println!("Saved tasks are off. Set saved_tasks = true under [control] to use them.");
+    }
+    Ok(())
 }
 
 fn interrupted() -> Error {
