@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::HudAnchor;
 use crate::daemon::{AgentPermissionDecision, AgentPermissionRequest};
 use crate::i18n::{I18nCatalog, Locale, MsgKey};
 use crate::recording::{RecordingState, RecordingStatus};
@@ -79,10 +80,29 @@ pub(super) struct CardLayout {
 }
 
 impl CardLayout {
+    /// The same clipped detail rectangle used for drawing, in client pixels.
+    pub(super) fn detail_viewport(&self, scale: f32) -> Rect {
+        let mut viewport = self.summary;
+        let bottom = self
+            .summary
+            .y
+            .saturating_add_unsigned(self.summary.height)
+            .saturating_sub_unsigned(self.overflow);
+        if bottom < self.summary.y + render::line_height(scale) as i32 {
+            viewport.y = self
+                .summary
+                .y
+                .saturating_sub_unsigned(self.scroll)
+                .max((14. * scale).round() as i32);
+        }
+        viewport.height = bottom.saturating_sub(viewport.y).max(0) as u32;
+        viewport
+    }
+
     pub fn scroll_by(&mut self, rows: i32, scale: f32) -> bool {
         let next = self
             .scroll
-            .saturating_add_signed((rows as f32 * 20. * scale).round() as i32)
+            .saturating_add_signed(rows.saturating_mul(render::line_height(scale) as i32))
             .min(self.overflow);
         let changed = self.scroll != next;
         self.scroll = next;
@@ -103,6 +123,7 @@ fn review_text(
     use MsgKey::*;
     use ReviewAction::*;
     let mut title = match &d.action {
+        StillExport => c.text(ReviewStillExport).into(),
         Move => c.text(ReviewMove).into(),
         Click { button, count } => c
             .text(ReviewClick)
@@ -145,7 +166,7 @@ fn review_text(
     }
     let mut context = Vec::new();
     if let Some(app) = d.application.as_deref().map(line).filter(|s| !s.is_empty()) {
-        context.push(app);
+        context.push(c.text(ReviewUnknownFocus).replace("{application}", &app));
     }
     if let Some(index) = d.display {
         context.push(
@@ -192,6 +213,7 @@ pub struct PillLayout {
     pub(super) card: Option<CardLayout>,
     pub(super) permission: Option<(u64, AgentPermissionRequest)>,
     pub(super) status: Rect,
+    pub(super) notice: Option<MsgKey>,
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
@@ -367,7 +389,7 @@ impl PillLayout {
         presentation: &HudPresentation,
         fonts: &mut FontSystem,
     ) -> Self {
-        Self::layout(scene, host, options, presentation, fonts, true)
+        Self::layout(scene, host, options, presentation, fonts, true, None)
     }
 
     pub(super) fn layout(
@@ -377,6 +399,7 @@ impl PillLayout {
         presentation: &HudPresentation,
         fonts: &mut FontSystem,
         can_edit: bool,
+        notice: Option<MsgKey>,
     ) -> Self {
         let c = I18nCatalog::new(options.locale);
         let state = &scene.pill;
@@ -398,6 +421,7 @@ impl PillLayout {
             host,
             orb: empty,
             status: empty,
+            notice,
             editor: None,
             stop: None,
             resume: None,
@@ -417,8 +441,6 @@ impl PillLayout {
                 / s))
             .ceil() as u32;
         let stop_w = stop_w.max(68);
-        let mut preferred_right = None;
-        let mut longest_label = 72;
         if trusted {
             l.trusted_card(state, presentation, fonts, px(stop_w));
         } else {
@@ -445,7 +467,9 @@ impl PillLayout {
                 PhaseTyping,
                 PhaseChecking,
             ];
-            if stopped {
+            if let Some(key) = notice {
+                labels.fill(key);
+            } else if stopped {
                 labels.fill(StatusStopped);
             }
             let longest = labels
@@ -454,7 +478,6 @@ impl PillLayout {
                 .max()
                 .unwrap()
                 .max(72);
-            longest_label = longest;
             let available = (host.width as f32 / s).floor() as u32;
             let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
             let reserved = if stopped {
@@ -488,7 +511,6 @@ impl PillLayout {
                 l.stop = Some(control(x, stop_w));
                 if editing {
                     l.editor = Some(control(36, x - 48));
-                    preferred_right = Some((host.width + px(live_w)) / 2);
                 } else if secondary {
                     let action = control(x - 40, 32);
                     if paused {
@@ -498,45 +520,29 @@ impl PillLayout {
                     }
                 }
             }
-        }
-        let (w, h) = (l.bounds.width, l.bounds.height);
-        let room = host.height.saturating_sub(h);
-        let left = preferred_right.map_or_else(
-            || host.width.saturating_sub(w) / 2,
-            |right| right.saturating_sub(w),
-        );
-        l.bounds.x = host.x.saturating_add_unsigned(left);
-        let top = options.top_offset.min(room);
-        l.bounds.y = host.y.saturating_add_unsigned(top);
-        // Review cards stay where the safety layout puts them.
-        if let Some(dock) = options.dock.filter(|_| options.movable && !trusted) {
-            l.vertical =
-                *state != PillState::Editing && matches!(dock.edge, Edge::Left | Edge::Right);
-            if l.vertical {
-                l.stack(longest_label, stop_w);
+            l.place_pill(options.top_offset, None, None);
+            if let Some(dock) = options.dock.filter(|_| options.movable) {
+                l.vertical = !editing && matches!(dock.edge, Edge::Left | Edge::Right);
+                if l.vertical {
+                    l.stack(longest, stop_w);
+                }
+                l.dock(dock, options.top_offset);
             }
-            let (ww, wh) = (l.bounds.width, l.bounds.height);
-            let margin = options.top_offset;
-            let place = |start: i32, span: u32, size: u32| {
-                let free = span.saturating_sub(size) as i64;
-                let left = (dock.along.clamp(0., 1.) * span as f32) as i64 - (size / 2) as i64;
-                start.saturating_add(left.clamp(0, free) as i32)
-            };
-            let near = |start: i32, span: u32, size: u32| {
-                start.saturating_add_unsigned(margin.min(span.saturating_sub(size)))
-            };
-            let far = |start: i32, span: u32, size: u32| {
-                start.saturating_add_unsigned(span.saturating_sub(size).saturating_sub(margin))
-            };
-            let (wx, wy) = match dock.edge {
-                Edge::Top => (place(host.x, host.width, ww), near(host.y, host.height, wh)),
-                Edge::Bottom => (place(host.x, host.width, ww), far(host.y, host.height, wh)),
-                Edge::Left => (near(host.x, host.width, ww), place(host.y, host.height, wh)),
-                Edge::Right => (far(host.x, host.width, ww), place(host.y, host.height, wh)),
-            };
-            l.bounds.x = wx;
-            l.bounds.y = wy;
+            return l;
         }
+        let room = host.height.saturating_sub(l.bounds.height);
+        let left = host.width.saturating_sub(l.bounds.width) / 2;
+        l.bounds.x = host.x.saturating_add_unsigned(left);
+        let clear_y = px(8);
+        // Only a height-capped card needs to override a zero top offset.
+        let min_top = if room == 2 * clear_y { clear_y } else { 0 };
+        let max_top = if room >= 2 * clear_y {
+            room - clear_y
+        } else {
+            room
+        };
+        let top = options.top_offset.clamp(min_top, max_top);
+        l.bounds.y = host.y.saturating_add_unsigned(top);
         if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
             ..
@@ -548,9 +554,9 @@ impl PillLayout {
                 PreviewGeometry::Drag { from, to } => covered(from) || covered(to),
             } {
                 l.bounds.y = host.y.saturating_add_unsigned(if top < room / 2 {
-                    room.saturating_sub(top)
+                    room.saturating_sub(top).min(max_top)
                 } else {
-                    0
+                    min_top
                 });
             }
         }
@@ -560,11 +566,6 @@ impl PillLayout {
     /// The on-screen window. The face is never turned.
     pub(super) fn window(&self) -> Rect {
         self.bounds
-    }
-
-    /// A window-local pixel as a face-local pixel (the same, now nothing turns).
-    pub(super) fn unrotate(&self, at: (i32, i32)) -> (i32, i32) {
-        at
     }
 
     /// Fork: a pill docked on a side edge stands tall, with its text and
@@ -586,6 +587,61 @@ impl PillLayout {
         }
         self.bounds.width = px(w);
         self.bounds.height = px(y);
+    }
+
+    /// Fork: put the pill at its spot on a screen edge.
+    pub(super) fn dock(&mut self, dock: PillDock, margin: u32) {
+        let host = self.host;
+        let (ww, wh) = (self.bounds.width, self.bounds.height);
+        let place = |start: i32, span: u32, size: u32| {
+            let free = span.saturating_sub(size) as i64;
+            let left = (dock.along.clamp(0., 1.) * span as f32) as i64 - (size / 2) as i64;
+            start.saturating_add(left.clamp(0, free) as i32)
+        };
+        let near = |start: i32, span: u32, size: u32| {
+            start.saturating_add_unsigned(margin.min(span.saturating_sub(size)))
+        };
+        let far = |start: i32, span: u32, size: u32| {
+            start.saturating_add_unsigned(span.saturating_sub(size).saturating_sub(margin))
+        };
+        (self.bounds.x, self.bounds.y) = match dock.edge {
+            Edge::Top => (place(host.x, host.width, ww), near(host.y, host.height, wh)),
+            Edge::Bottom => (place(host.x, host.width, ww), far(host.y, host.height, wh)),
+            Edge::Left => (near(host.x, host.width, ww), place(host.y, host.height, wh)),
+            Edge::Right => (far(host.x, host.width, ww), place(host.y, host.height, wh)),
+        };
+    }
+
+    /// Move the surface only. All control rectangles stay in bitmap coordinates.
+    pub(super) fn place_pill(
+        &mut self,
+        top_offset: u32,
+        anchor: Option<HudAnchor>,
+        drag: Option<(i32, i32)>,
+    ) {
+        use HudAnchor::*;
+        let host = self.host;
+        let dx = host.width.saturating_sub(self.bounds.width);
+        let dy = host.height.saturating_sub(self.bounds.height);
+        if let Some((x, y)) = drag {
+            self.bounds.x = x.clamp(host.x, host.x.saturating_add_unsigned(dx));
+            self.bounds.y = y.clamp(host.y, host.y.saturating_add_unsigned(dy));
+            return;
+        }
+        let left = match anchor {
+            Some(TopLeft | MiddleLeft | BottomLeft) => 0,
+            Some(_) => dx,
+            // Keep the live Stop edge when the editor or transcript grows.
+            None => (host.width.saturating_sub(self.live_width) / 2 + self.live_width)
+                .saturating_sub(self.bounds.width),
+        };
+        let top = match anchor {
+            Some(MiddleLeft | MiddleRight) => dy / 2,
+            Some(BottomLeft | BottomRight) => dy,
+            _ => top_offset.min(dy),
+        };
+        self.bounds.x = host.x.saturating_add_unsigned(left);
+        self.bounds.y = host.y.saturating_add_unsigned(top);
     }
 
     /// Grow into the usable space to the left of Stop. Translate the local
@@ -640,6 +696,13 @@ impl PillLayout {
 
     pub(super) fn radius(&self) -> u32 {
         (if self.card.is_some() { 18. } else { 22. } * self.scale).round() as u32
+    }
+
+    pub(super) fn local_point(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        (
+            x.saturating_sub(self.bounds.x),
+            y.saturating_sub(self.bounds.y),
+        )
     }
 
     pub(super) fn contains(&self, x: i32, y: i32) -> bool {
@@ -746,10 +809,20 @@ impl PillLayout {
         // Leave space for the dot, HH:MM:SS and a gap, even in the first minute.
         let recording_summary = summary(inner.saturating_sub(px(84)));
         let detail_h = full_summary.height;
-        let height = (body + detail_h + px(28) + footer).min(self.host.height);
+        let max_height = if self.host.height > px(200) + 2 * gap {
+            self.host.height - 2 * gap
+        } else {
+            self.host.height
+        };
+        let height = (body + detail_h + 2 * px(14) + footer).min(max_height);
         let bottom = height.saturating_sub(px(14) + row_h);
         let start = height.saturating_sub(px(14) + footer);
         let viewport = start.saturating_sub(px(14));
+        let line_h = render::line_height(s);
+        let mut scroll_bottom = viewport;
+        if body + detail_h > viewport && viewport >= body + line_h {
+            scroll_bottom = body + (viewport - body) / line_h * line_h;
+        }
         self.bounds = rect(0, 0, w, height);
         self.status = rect(margin, px(14) + (head_h - title_h) / 2, title_w, title_h);
         self.stop = Some(rect(right - stop_w, px(14), stop_w, px(32)));
@@ -782,7 +855,7 @@ impl PillLayout {
             accept,
             decline,
             scroll: 0,
-            overflow: (body + detail_h).saturating_sub(viewport),
+            overflow: (body + detail_h).saturating_sub(scroll_bottom),
         });
     }
 
@@ -919,6 +992,25 @@ impl PillLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_focus_review_names_the_application_in_the_localized_warning() {
+        let details = ReviewDetails {
+            action: ReviewAction::Text { characters: 6 },
+            application: Some("Editor".into()),
+            target: None,
+            display: None,
+            effect: None,
+        };
+        let c = I18nCatalog::new(crate::i18n::Locale::De);
+        let (_, body) = review_text(c, &details, None);
+        assert!(
+            body.contains(
+                &c.text(MsgKey::ReviewUnknownFocus)
+                    .replace("{application}", "Editor")
+            )
+        );
+    }
 
     fn scene() -> Scene {
         Scene {

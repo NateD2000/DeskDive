@@ -128,7 +128,7 @@ impl Approved {
 
 /// Looking, waiting, hovering and scrolling do not end a plan.
 pub(super) fn passive(update: &Update) -> bool {
-    !super::gate::acts_on_desktop(update)
+    super::gate::effect(update) != super::gate::Effect::DesktopInput
         || matches!(
             update,
             Update::Ready(Action::Move { .. } | Action::Scroll { .. })

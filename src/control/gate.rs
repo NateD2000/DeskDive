@@ -17,12 +17,15 @@ pub(super) const INEFFECTIVE_REASON: &str =
 #[derive(Default)]
 pub(super) struct ProgressGuard {
     ineffective: u8,
-    pending: Option<Observation>,
+    pending: Option<(bool, Observation)>,
 }
 
 pub(super) enum ActionProgress {
     Compared(bool),
-    AwaitingCapture(Box<Observation>),
+    AwaitingCapture {
+        is_move: bool,
+        before: Box<Observation>,
+    },
 }
 
 impl ProgressGuard {
@@ -30,16 +33,25 @@ impl ProgressGuard {
         self.ineffective < 2 && self.pending.is_none()
     }
 
-    pub fn captured(&mut self, frame: &Observation) {
+    pub fn awaiting_capture(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns true when this frame settled a deferred action.
+    pub fn captured(&mut self, frame: &Observation) -> bool {
         if self
             .pending
             .as_ref()
-            .is_some_and(|before| before.observation_id != frame.observation_id)
-            && let Some(before) = self.pending.take()
+            .is_some_and(|(_, before)| before.observation_id != frame.observation_id)
+            && let Some((is_move, before)) = self.pending.take()
         {
             // Only the first two samples may wait for the next capture.
-            self.record(ActionProgress::Compared(progressed(&before, frame)));
+            self.record(ActionProgress::Compared(progressed_for(
+                is_move, &before, frame,
+            )));
+            return true;
         }
+        false
     }
 
     pub fn observe(&mut self, before: &Observation, after: &Observation) {
@@ -51,8 +63,8 @@ impl ProgressGuard {
     pub fn record(&mut self, sample: ActionProgress) -> bool {
         let progress = match sample {
             ActionProgress::Compared(value) => value,
-            ActionProgress::AwaitingCapture(before) => {
-                self.pending = Some(*before);
+            ActionProgress::AwaitingCapture { is_move, before } => {
+                self.pending = Some((is_move, *before));
                 return false;
             }
         };
@@ -267,23 +279,27 @@ pub(super) fn destructive(label: &str) -> bool {
         })
 }
 
-/// Whether an update acts on the desktop (moves or clicks the pointer, presses
-/// keys, types, opens or focuses things) as opposed to looking at it, drawing on
-/// the HUD or stopping. Matched exhaustively, so a new kind of update has to be
-/// placed on one side or the other.
-pub(super) fn acts_on_desktop(update: &Update) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    ReadOnly,
+    DesktopInput,
+    StillExport,
+}
+
+pub(super) fn effect(update: &Update) -> Effect {
     match update {
-        _ if super::success::target(update).is_some() => false,
+        _ if super::success::target(update).is_some() => Effect::ReadOnly,
         // It writes a note; nothing runs until the user starts it.
-        _ if super::handoff::target(update).is_some() => false,
-        Update::SemanticAction { .. } | Update::Block(_) => true,
+        _ if super::handoff::target(update).is_some() => Effect::ReadOnly,
+        Update::StillExport => Effect::StillExport,
+        Update::SemanticAction { .. } | Update::Block(_) => Effect::DesktopInput,
         Update::Ready(action) => match action {
             Action::Move { .. }
             | Action::Click { .. }
             | Action::Drag { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
-            | Action::Text(_) => true,
+            | Action::Text(_) => Effect::DesktopInput,
             Action::Inspect { .. }
             | Action::Wait(_)
             | Action::Stop
@@ -291,16 +307,46 @@ pub(super) fn acts_on_desktop(update: &Update) -> bool {
             | Action::Box { .. }
             | Action::Arrow { .. }
             | Action::Label { .. }
-            | Action::Clear => false,
+            | Action::Clear => Effect::ReadOnly,
         },
         Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_) | Update::SceneDelta { .. } => {
-            false
+            Effect::ReadOnly
         }
     }
 }
 
 pub(super) fn single_backspace(update: &Update) -> bool {
     matches!(update, Update::Ready(Action::Key { chord }) if matches!(chord.as_slice(), [key] if key.eq_ignore_ascii_case("backspace")))
+}
+
+fn printable(key: &str) -> bool {
+    key.eq_ignore_ascii_case("space")
+        || (key.chars().count() == 1 && !key.starts_with(char::is_control))
+}
+
+fn command_modifier(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "cmd" | "command" | "meta" | "super" | "win"
+    )
+}
+
+pub(super) fn protected_entry(update: &Update) -> bool {
+    match update {
+        Update::Ready(Action::Text(_)) => true,
+        Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("clipboard_paste"),
+        Update::Ready(Action::Key { chord }) => {
+            let command = chord
+                .iter()
+                .position(|key| command_modifier(key))
+                .unwrap_or(chord.len());
+            chord[..command].iter().any(|key| printable(key))
+                || chord[command..]
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case("v"))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn editable(observation: &Observation) -> bool {
@@ -400,13 +446,56 @@ pub(super) fn summary(update: &Update) -> String {
     detail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewDetails> {
+pub(super) fn details(
+    update: &Update,
+    application: Option<String>,
+) -> Arc<crate::overlay::ReviewDetails> {
     use crate::overlay::{ReviewAction, ReviewDetails};
+    if application.is_some() {
+        // Show the operation and its extent without echoing private input.
+        let action = match update {
+            Update::Ready(Action::Text(text)) => ReviewAction::Text {
+                characters: text.chars().count(),
+            },
+            Update::SemanticAction { target, .. } => ReviewAction::Paste {
+                characters: (!target.is_empty()).then(|| target.chars().count()),
+            },
+            Update::Ready(Action::Key { chord }) if chord.iter().all(|key| printable(key)) => {
+                ReviewAction::Text {
+                    characters: chord.len(),
+                }
+            }
+            Update::Ready(Action::Key { chord }) => {
+                let mut chord = chord.clone();
+                for key in chord.iter_mut().take_while(|key| !command_modifier(key)) {
+                    if printable(key) {
+                        *key = "*".into();
+                    }
+                }
+                ReviewAction::Key { chord }
+            }
+            _ => unreachable!("only protected entry can have an unknown focus"),
+        };
+        return Arc::new(ReviewDetails {
+            action,
+            target: None,
+            application,
+            display: None,
+            effect: None,
+        });
+    }
     let target_text = |t: &Target| match t {
         Target::Query(q) => Some(crate::models::motor::shown(q)).filter(|s| !s.is_empty()),
         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
     };
     let d = match update {
+        Update::StillExport => ReviewDetails {
+            action: ReviewAction::StillExport,
+            target: None,
+            application: None,
+            display: None,
+            effect: None,
+        },
         Update::Block(block) => ReviewDetails {
             action: ReviewAction::Block {
                 steps: block.steps().len(),
@@ -538,101 +627,177 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
     std::sync::Arc::new(d)
 }
 
-// The frozen observation has no element identity. Require the same focus,
-// display layout and pixels around the focused window and pinned target.
-// The human pointer can move independently of the target during confirmation.
-pub(super) fn recheck(before: &Observation, after: &Observation, pin: &ResolvedAction) -> Gate {
-    let target_roi = match pin.step {
-        ResolvedStep::Move(target)
-        | ResolvedStep::Click { target, .. }
-        | ResolvedStep::Scroll { target, .. } => motion::target_roi(before.bounds, target, None),
-        ResolvedStep::Drag { from, to } => motion::target_roi(before.bounds, from, Some(to)),
-        _ => None,
+pub(super) fn on_display(
+    action: &ResolvedAction,
+    monitors: &[crate::desktop::MonitorInfo],
+) -> bool {
+    let inside = |(x, y)| {
+        action.bounds.contains(x, y)
+            && (monitors.is_empty() || monitors.iter().any(|m| m.bounds.contains(x, y)))
     };
-    recheck_pixels(before, after, target_roi)
+    match action.step {
+        ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. }
+        | ResolvedStep::Move(target) => inside(target.point),
+        ResolvedStep::Drag { from, to } => inside(from.point) && inside(to.point),
+        _ => true,
+    }
 }
 
-fn recheck_pixels(before: &Observation, after: &Observation, target_roi: Option<Rect>) -> Gate {
-    const MAX_CHANNEL_DRIFT: u8 = 8;
-    if before.bounds != after.bounds
-        || before.monitors != after.monitors
-        || before.active_window != after.active_window
-        || before.frame.dimensions() != after.frame.dimensions()
-    {
-        return Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
+fn display_scale(frame: &Observation, roi: Rect) -> Option<f64> {
+    let right = roi.x.checked_add_unsigned(roi.width.checked_sub(1)?)?;
+    let bottom = roi.y.checked_add_unsigned(roi.height.checked_sub(1)?)?;
+    frame
+        .monitors
+        .iter()
+        .find(|m| m.bounds.contains(roi.x, roi.y) && m.bounds.contains(right, bottom))
+        .map(|m| m.scale_factor)
+}
+
+// FrameGate identifies a single stroke but doesn't expose its extent. Keep
+// the two-pixel limit unless the whole stroke belongs to one native 2x display.
+fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina: bool) -> bool {
+    let bounds = before.bounds;
+    let native = allow_retina && before.frame.dimensions() == (bounds.width, bounds.height);
+    if native && display_scale(before, roi) == Some(2.0) {
+        return true;
     }
-    let (w, h) = before.frame.dimensions();
-    let map = |roi| crate::frame::frame_roi(before, roi);
-    let window_bounds = before
-        .active_window
-        .as_ref()
-        .and_then(|window| window.bounds);
-    // A top-level window's outermost pixels belong to the compositor: a thin,
-    // translucent border and rounded corners show whatever lies behind the
-    // window, so a repaint there is not a change to the confirmed content.
-    let interior = window_bounds.and_then(window_interior);
-    let window = interior
-        .and_then(|bounds| clip_to_capture(bounds, before.bounds))
-        .and_then(map);
-    let corners: Vec<(u32, u32, u32, u32)> = interior
-        .map(|bounds| window_corners(bounds, corner_radius(before, bounds)))
-        .into_iter()
-        .flatten()
-        .filter_map(|corner| clip_to_capture(corner, before.bounds))
-        .filter_map(map)
-        .collect();
-    let in_corner = |col: u32, row: u32| {
-        corners
-            .iter()
-            .any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row))
+    let Some((x, y, width, height)) = crate::frame::frame_roi(before, roi) else {
+        return false;
     };
-    let target = target_roi.and_then(map);
-    let (primary, extra) = match (window, target_roi, target) {
-        (Some(window), None, _) => (window, None),
-        (Some(window), Some(_), Some(target)) => (window, Some(target)),
-        _ => ((0, 0, w, h), None),
-    };
-    let (px, py, pw, ph) = primary;
-    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
-    let mut changed = 0u32;
-    for (x, y, width, height) in
-        std::iter::once(primary).chain(extra.filter(|extra| *extra != primary))
-    {
-        for row in y..y + height {
-            for col in x..x + width {
-                let a = before.frame.get_pixel(col, row).0;
-                let b = after.frame.get_pixel(col, row).0;
-                if (0..4).all(|i| a[i].abs_diff(b[i]) <= MAX_CHANNEL_DRIFT) {
-                    continue;
-                }
-                let is_primary = (x, y, width, height) == primary;
-                if is_primary && window.is_some() && in_corner(col, row) {
-                    continue;
-                }
-                // Count a changed pixel in the overlap only once.
-                if !is_primary
-                    && window.is_some()
-                    && (px..px + pw).contains(&col)
-                    && (py..py + ph).contains(&row)
-                    && !in_corner(col, row)
-                {
-                    continue;
-                }
-                changed += 1;
+    let (mut left, mut top, mut right, mut bottom) = (x + width, y + height, x, y);
+    for row in y..y + height {
+        for col in x..x + width {
+            let a = before.frame.get_pixel(col, row);
+            let b = after.frame.get_pixel(col, row);
+            if (0..3).any(|c| a[c].abs_diff(b[c]) > 3) {
                 left = left.min(col);
-                right = right.max(col + 1);
                 top = top.min(row);
-                bottom = bottom.max(row + 1);
-                if right - left > 2 || bottom - top > 48 {
-                    return Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
-                }
+                right = right.max(col);
+                bottom = row;
             }
         }
     }
-    if changed == 0 || (bottom - top >= 4 && changed == (right - left) * (bottom - top)) {
-        Gate::Allow
-    } else {
-        Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
+    if right - left < 2 {
+        return true;
+    }
+    let (Some(x), Some(y)) = (
+        bounds.x.checked_add_unsigned(left),
+        bounds.y.checked_add_unsigned(top),
+    ) else {
+        return false;
+    };
+    native
+        && display_scale(
+            before,
+            Rect {
+                x,
+                y,
+                width: right - left + 1,
+                height: bottom - top + 1,
+            },
+        ) == Some(2.0)
+}
+
+// The human pointer can move independently of the target during confirmation.
+pub(super) fn recheck(
+    before: &Observation,
+    after: &Observation,
+    pin: &ResolvedAction,
+) -> Result<(), ReviewRejection> {
+    use crate::frame::{FrameGate, RoiComparison};
+    if before.bounds != after.bounds
+        || before.bounds != pin.bounds
+        || before.monitors != after.monitors
+        || before.frame.dimensions() != after.frame.dimensions()
+        || !on_display(pin, &after.monitors)
+    {
+        return Err(ReviewRejection::DisplayChanged);
+    }
+    if before.active_window != after.active_window {
+        return Err(ReviewRejection::FocusChanged);
+    }
+    // A passive sample or a collapsed raster cannot establish the reviewed
+    // location, even if both buffers are byte-for-byte equal.
+    let (width, height) = before.frame.dimensions();
+    if pin.observation_id != before.observation_id
+        || before.observation_id == 0
+        || after.observation_id == 0
+        || width < before.bounds.width.min(2)
+        || height < before.bounds.height.min(2)
+    {
+        return Err(ReviewRejection::EvidenceUnavailable);
+    }
+    if before.frame == after.frame {
+        return Ok(());
+    }
+    // A stroke over a pin could be a changed glyph. Check each endpoint
+    // independently, even when its box coincides with the focused window.
+    let frames = FrameGate::default();
+    let check_target = |target: ResolvedTarget| {
+        let roi = target
+            .bounds
+            .or_else(|| motion::target_roi(before.bounds, target, None))
+            .ok_or(ReviewRejection::EvidenceUnavailable)?;
+        match frames.compare_roi(before, after, roi) {
+            RoiComparison::Unchanged => Ok(()),
+            RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
+            _ => Err(ReviewRejection::TargetChanged),
+        }
+    };
+    let allow_retina = match &pin.step {
+        ResolvedStep::Move(target)
+        | ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. } => {
+            check_target(*target)?;
+            true
+        }
+        ResolvedStep::Drag { from, to } => {
+            check_target(*from)?;
+            check_target(*to)?;
+            true
+        }
+        // Without a spatial pin, the wider caret exception is specific to
+        // plain Enter. It must not extend to destructive key combinations.
+        ResolvedStep::Key { chord } => matches!(chord.as_slice(), [key]
+            if matches!(key.to_ascii_lowercase().as_str(), "enter" | "return" | "kp_enter")),
+        _ => false,
+    };
+    // Quartz projects a spanning window using one display's scale, which
+    // can omit content on the far side. Use the full capture when uncertain.
+    // Fork: a top-level window's outermost pixels belong to the compositor. A
+    // thin border and rounded corners show whatever lies behind the window, so
+    // a repaint there is not a change to the confirmed content (#149).
+    let window = before
+        .active_window
+        .as_ref()
+        .and_then(|w| w.bounds)
+        .and_then(window_interior);
+    let visible = window
+        .and_then(|r| {
+            // GDI captures exact pixels, so an off-screen part is just absent.
+            if cfg!(windows) {
+                clip_to_capture(r, before.bounds)
+            } else {
+                Some(r)
+            }
+        })
+        .filter(|r| {
+            display_scale(before, *r).is_some() && crate::frame::frame_roi(before, *r).is_some()
+        });
+    let masked;
+    let (roi, after) = match (visible, window) {
+        (Some(visible), Some(window)) => {
+            masked = without_corners(before, after, window);
+            (visible, &masked)
+        }
+        _ => (before.bounds, after),
+    };
+    match frames.compare_roi(before, after, roi) {
+        RoiComparison::Unchanged => Ok(()),
+        RoiComparison::CursorFlickerOnly if caret_fits(before, after, roi, allow_retina) => Ok(()),
+        RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
+        _ => Err(ReviewRejection::TargetChanged),
     }
 }
 
@@ -684,6 +849,24 @@ fn window_corners(interior: Rect, radius: u32) -> Vec<Rect> {
     .collect()
 }
 
+/// `after` with the window's rounded corners as they were in `before`.
+fn without_corners(before: &Observation, after: &Observation, window: Rect) -> Observation {
+    let mut after = after.clone();
+    let frame = Arc::make_mut(&mut after.frame);
+    for (x, y, width, height) in window_corners(window, corner_radius(before, window))
+        .into_iter()
+        .filter_map(|corner| clip_to_capture(corner, before.bounds))
+        .filter_map(|corner| crate::frame::frame_roi(before, corner))
+    {
+        for row in y..y + height {
+            for col in x..x + width {
+                frame.put_pixel(col, row, *before.frame.get_pixel(col, row));
+            }
+        }
+    }
+    after
+}
+
 fn clip_to_capture(roi: Rect, capture: Rect) -> Option<Rect> {
     let x = roi.x.max(capture.x);
     let y = roi.y.max(capture.y);
@@ -725,17 +908,22 @@ mod tests {
         let base = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 10, 10, 255]));
         let before = obs_with(base.clone());
 
+        let pin = ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Text("x".into()),
+        };
         let mut caret = base.clone();
         for y in 10..26 {
             caret.put_pixel(20, y, image::Rgba([240, 240, 240, 255]));
         }
-        assert_eq!(recheck_pixels(&before, &obs_with(caret), None), Gate::Allow);
+        assert_eq!(recheck(&before, &obs_with(caret), &pin), Ok(()));
 
         let mut dot = base.clone();
         dot.put_pixel(20, 10, image::Rgba([240, 240, 240, 255]));
         assert!(matches!(
-            recheck_pixels(&before, &obs_with(dot), None),
-            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+            recheck(&before, &obs_with(dot), &pin),
+            Err(ReviewRejection::TargetChanged)
         ));
 
         let mut wide = base;
@@ -745,8 +933,8 @@ mod tests {
             }
         }
         assert!(matches!(
-            recheck_pixels(&before, &obs_with(wide), None),
-            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+            recheck(&before, &obs_with(wide), &pin),
+            Err(ReviewRejection::TargetChanged)
         ));
     }
 
@@ -766,6 +954,7 @@ mod tests {
             editable: None,
             bounds: Some(bounds),
         });
+        obs.monitors = screen(obs.bounds, 1.0);
         obs
     }
 
@@ -780,28 +969,56 @@ mod tests {
         after
     }
 
-    fn assert_drift(gate: Gate) {
-        assert_eq!(
-            gate,
-            Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
-        );
+    /// Typing has no pinned target, so only the window is compared.
+    fn check(before: &Observation, after: &Observation) -> Result<(), ReviewRejection> {
+        let pin = ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Text("x".into()),
+        };
+        recheck(before, after, &pin)
+    }
+
+    fn click_on(before: &Observation, bounds: Rect) -> ResolvedAction {
+        ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Click {
+                target: HudTarget {
+                    point: (bounds.x + 1, bounds.y + 1),
+                    bounds: Some(bounds),
+                },
+                button: crate::desktop::MouseButton::Left,
+                count: 1,
+            },
+        }
+    }
+
+    fn screen(bounds: Rect, scale_factor: f64) -> Vec<crate::desktop::MonitorInfo> {
+        vec![crate::desktop::MonitorInfo {
+            id: "m".into(),
+            bounds,
+            work_area: None,
+            scale_factor,
+            primary: true,
+        }]
+    }
+
+    fn assert_drift(result: Result<(), ReviewRejection>) {
+        assert_eq!(result, Err(ReviewRejection::TargetChanged));
     }
 
     #[test]
     fn recheck_ignores_video_and_clock_outside_the_window() {
         let before = focused(WINDOW);
         let after = changed(&changed(&before, 0, 0, 12, 24), 56, 44, 8, 4);
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_eq!(check(&before, &after), Ok(()));
     }
 
     #[test]
     fn recheck_blocks_an_edit_inside_the_window() {
         let before = focused(WINDOW);
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 32, 24, 1, 1),
-            None,
-        ));
+        assert_drift(check(&before, &changed(&before, 32, 24, 1, 1)));
     }
 
     #[test]
@@ -809,9 +1026,9 @@ mod tests {
         // #149: the translucent top border showed a repaint behind the window.
         let before = focused(WINDOW);
         let after = changed(&before, 30, 8, 3, 1);
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_eq!(check(&before, &after), Ok(()));
         let after = changed(&before, 47, 20, 1, 3);
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_eq!(check(&before, &after), Ok(()));
     }
 
     #[test]
@@ -820,18 +1037,10 @@ mod tests {
         // Corner squares of the interior (17, 9, 30, 30) with radius 7.
         for (x, y) in [(17, 9), (40, 9), (17, 32), (40, 32)] {
             let after = changed(&before, x, y, 7, 7);
-            assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+            assert_eq!(check(&before, &after), Ok(()));
         }
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 24, 9, 1, 1),
-            None,
-        ));
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 17, 16, 1, 1),
-            None,
-        ));
+        assert_drift(check(&before, &changed(&before, 24, 9, 1, 1)));
+        assert_drift(check(&before, &changed(&before, 17, 16, 1, 1)));
     }
 
     #[test]
@@ -844,50 +1053,33 @@ mod tests {
             height: 4,
         };
         let after = changed(&before, 18, 10, 1, 1);
-        assert_drift(recheck_pixels(&before, &after, Some(target)));
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_drift(recheck(&before, &after, &click_on(&before, target)));
+        assert_eq!(check(&before, &after), Ok(()));
     }
 
     #[test]
     fn recheck_scales_the_corner_radius_with_the_window_monitor() {
         let mut before = focused(WINDOW);
-        let monitor = |x, scale_factor| crate::desktop::MonitorInfo {
-            id: format!("m{x}"),
-            bounds: Rect {
-                x,
-                y: 0,
-                width: 32,
-                height: 48,
-            },
-            work_area: None,
-            scale_factor,
-            primary: x == 0,
-        };
-        before.monitors = vec![monitor(0, 1.5), monitor(32, 1.0)];
+        before.monitors = screen(before.bounds, 1.5);
         // ceil(8 * 1.5) - 1 = 11 pixels from the interior corner.
-        let after = changed(&before, 27, 19, 1, 1);
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 28, 20, 1, 1),
-            None,
-        ));
+        assert_eq!(check(&before, &changed(&before, 27, 19, 1, 1)), Ok(()));
+        assert_drift(check(&before, &changed(&before, 28, 20, 1, 1)));
     }
 
     #[test]
     fn recheck_allows_a_caret_inside_the_window() {
         let before = focused(WINDOW);
         let after = changed(&changed(&before, 20, 10, 2, 16), 0, 0, 12, 24);
-        assert_eq!(recheck_pixels(&before, &after, None), Gate::Allow);
+        assert_eq!(check(&before, &after), Ok(()));
     }
 
     #[test]
     fn recheck_uses_the_whole_frame_without_window_bounds() {
         let mut before = focused(WINDOW);
         before.active_window.as_mut().unwrap().bounds = None;
-        assert_drift(recheck_pixels(&before, &changed(&before, 0, 0, 1, 1), None));
+        assert_drift(check(&before, &changed(&before, 0, 0, 1, 1)));
         before.active_window = None;
-        assert_drift(recheck_pixels(&before, &changed(&before, 0, 0, 1, 1), None));
+        assert_drift(check(&before, &changed(&before, 0, 0, 1, 1)));
     }
 
     #[test]
@@ -903,21 +1095,12 @@ mod tests {
             width: 127,
             height: 95,
         };
+        before.monitors = screen(before.bounds, 1.0);
         // At half scale the window spans (8, 8) to (24, 24); its center counts,
         // its compositor border does not.
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 16, 16, 1, 1),
-            None,
-        ));
-        assert_eq!(
-            recheck_pixels(&before, &changed(&before, 8, 8, 1, 1), None),
-            Gate::Allow
-        );
-        assert_eq!(
-            recheck_pixels(&before, &changed(&before, 25, 24, 1, 1), None),
-            Gate::Allow
-        );
+        assert_drift(check(&before, &changed(&before, 16, 16, 1, 1)));
+        assert_eq!(check(&before, &changed(&before, 8, 8, 1, 1)), Ok(()));
+        assert_eq!(check(&before, &changed(&before, 25, 24, 1, 1)), Ok(()));
     }
 
     #[test]
@@ -927,15 +1110,8 @@ mod tests {
             y: 32,
             ..WINDOW
         });
-        assert_drift(recheck_pixels(
-            &before,
-            &changed(&before, 0, 47, 1, 1),
-            None,
-        ));
-        assert_eq!(
-            recheck_pixels(&before, &changed(&before, 24, 47, 1, 1), None),
-            Gate::Allow
-        );
+        assert_drift(check(&before, &changed(&before, 0, 47, 1, 1)));
+        assert_eq!(check(&before, &changed(&before, 24, 47, 1, 1)), Ok(()));
     }
 
     #[test]
@@ -961,17 +1137,8 @@ mod tests {
         assert_drift(recheck(&before, &changed(&before, 57, 14, 1, 1), &pin));
         assert_eq!(
             recheck(&before, &changed(&before, 50, 14, 1, 1), &pin),
-            Gate::Allow
+            Ok(())
         );
-    }
-
-    #[test]
-    fn recheck_counts_a_caret_in_both_regions_once() {
-        let before = focused(WINDOW);
-        let after = changed(&before, 20, 10, 2, 16);
-        assert_eq!(recheck_pixels(&before, &after, Some(WINDOW)), Gate::Allow);
-        let overlap = Rect { x: 20, ..WINDOW };
-        assert_eq!(recheck_pixels(&before, &after, Some(overlap)), Gate::Allow);
     }
 
     #[test]

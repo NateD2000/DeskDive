@@ -147,25 +147,30 @@ impl Dib {
 
     fn capture_all(bounds: Rect) -> io::Result<RgbaImage> {
         let dib = Self::new(bounds.width, bounds.height)?;
-        let mut data = unsafe {
-            if BitBlt(
-                dib.dc,
-                0,
-                0,
-                bounds.width as i32,
-                bounds.height as i32,
-                dib.screen,
-                bounds.x,
-                bounds.y,
-                SRCCOPY | CAPTUREBLT,
-            ) == 0
-                || GdiFlush() == 0
-            {
-                return Err(io::Error::last_os_error());
+        {
+            // CAPTUREBLT includes layered windows. The interprocess reservation
+            // must cover the actual read even for a standalone benchmark.
+            let _clean = super::reserve_clean_capture()?;
+            unsafe {
+                if BitBlt(
+                    dib.dc,
+                    0,
+                    0,
+                    bounds.width as i32,
+                    bounds.height as i32,
+                    dib.screen,
+                    bounds.x,
+                    bounds.y,
+                    SRCCOPY | CAPTUREBLT,
+                ) == 0
+                    || GdiFlush() == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            // GdiFlush guarantees the blit is complete before CPU access.
-            std::slice::from_raw_parts(dib.bits, dib.len).to_vec()
-        };
+        }
+        // GdiFlush completed the blit. Conversion needs only our private DIB.
+        let mut data = unsafe { std::slice::from_raw_parts(dib.bits, dib.len).to_vec() };
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;

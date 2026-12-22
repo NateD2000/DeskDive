@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -746,6 +746,7 @@ dependencies = [
  "foreign-types 0.5.0",
  "futures",
  "getrandom 0.4.4",
+ "hyper-util",
  "image",
  "libc",
  "p256",

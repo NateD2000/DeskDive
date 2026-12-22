@@ -264,6 +264,7 @@ mod tests {
         assert_eq!(kept, [100, late]);
         let now = now_ms();
         assert!((now - since(None)) <= 7 * DAY_MS + 60_000);
-        assert!(now - since(Some(2)) >= 2 * DAY_MS);
+        // `since` reads the clock again, so it can land a little later.
+        assert!((2 * DAY_MS - 60_000..=2 * DAY_MS).contains(&(now - since(Some(2)))));
     }
 }

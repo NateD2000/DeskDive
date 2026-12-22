@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use deskdive::{
     audio, bench,
     cli::{
@@ -275,9 +275,9 @@ async fn launch(
     }
     #[cfg(target_os = "linux")]
     let desktop = if resident {
-        desktop::platform_desktop()?
+        desktop::platform_desktop_with_settings(&app.control)?
     } else {
-        linux_desktop(command)?
+        linux_desktop(command, &app.control)?
     };
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
@@ -307,8 +307,11 @@ async fn launch(
     if app.control.audit_trail {
         deskdive::audit::enable(root.join("audit.log"));
     }
-    let (models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let (mut models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
     runtime.phone = deskdive::remote::enroll::load(&root, &app);
+    if matches!(command, Command::Run { dev: true, .. }) {
+        models.brain = deskdive::models::brain::with_standalone_trace(models.brain);
+    }
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
         Command::Run { headless, .. } => *headless,
@@ -726,7 +729,10 @@ fn needs_wayland(outcome: &deskdive::session::Outcome) -> bool {
 /// asking is safe. The decision itself comes from `session::resolve`, which
 /// `platform_desktop`, `doctor` and the overlay share, so it is made once.
 #[cfg(target_os = "linux")]
-fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
+fn linux_desktop(
+    command: &Command,
+    settings: &deskdive::config::ControlSettings,
+) -> Result<Arc<dyn DesktopBackend>, Error> {
     use deskdive::session::{self, Outcome};
     use std::io::IsTerminal;
 
@@ -793,7 +799,7 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
     if let Outcome::Ready { session, how, .. } = &outcome {
         tracing::info!("{session} session ({how})");
     }
-    match desktop::platform_desktop() {
+    match desktop::platform_desktop_with_settings(settings) {
         // The same courtesy once the backend was actually tried: no capture helper, a
         // compositor that went away, or a build without Wayland.
         Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
@@ -1059,7 +1065,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             let ipc = LocalIpcClient::connect_default();
             let result = match cli.command.take() {
                 Some(Command::Daemon(DaemonCommand::Status)) => {
-                    ipc.request(IpcRequest::Status).await
+                    ipc.request(IpcRequest::StatusCurrent).await
                 }
                 Some(Command::Daemon(DaemonCommand::Stop)) => {
                     ipc.request(IpcRequest::Shutdown).await
@@ -1157,6 +1163,9 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     if let Some(host) = &attached
         && !matches!(command, Command::Bench { .. })
     {
+        if matches!(command, Command::Run { dev: true, .. }) {
+            return Err("--dev requires a standalone session. A daemon is already running.".into());
+        }
         let work = async {
             match command {
                 Command::Mcp { .. } => {
@@ -1207,7 +1216,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 let _ = text_only;
                 #[cfg(windows)]
                 deskdive::control::saved::spawn(host.unwrap().control().clone());
-                interactive::run(host.unwrap().control(), prompt).await?;
+                interactive::run(host.unwrap().control(), prompt, hud_locale).await?;
             }
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {
@@ -1413,6 +1422,15 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
+    // clap propagates a global --json before the subcommand after checking conflicts.
+    if json && matches!(cli.command, Some(Command::Run { dev: true, .. })) {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--dev cannot be used with --json",
+            )
+            .exit();
+    }
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -1480,6 +1498,7 @@ mod tests {
         let run = Command::Run {
             prompt: None,
             text_only: false,
+            dev: false,
             headless: false,
         };
         let bench = Command::Bench {
