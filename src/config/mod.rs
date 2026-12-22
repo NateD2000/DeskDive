@@ -255,6 +255,8 @@ pub struct ControlSettings {
     pub task_reports: bool,
     /// Fork: let the model write a task down for Claude Code (deskdive handoff).
     pub claude_handoff: bool,
+    /// Fork: "undo last 3" in the bar.
+    pub undo_steps: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +297,7 @@ impl Default for ControlSettings {
             saved_tasks: false,
             task_reports: false,
             claude_handoff: false,
+            undo_steps: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }

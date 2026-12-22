@@ -618,6 +618,16 @@ impl Owner {
         result: &Result<ResultMsg, ControlError>,
     ) {
         let disposition = step_disposition(result);
+        use crate::telemetry::history::HistoryDisposition as D;
+        if !dry_run
+            && matches!(
+                disposition,
+                D::Executed | D::Verified | D::AppliedUnverified
+            )
+            && let Some(name) = &step.name
+        {
+            crate::control::undo::screen_done(name);
+        }
         if !dry_run
             && matches!(
                 disposition,
@@ -796,7 +806,7 @@ impl Step {
             confirmed,
             before: None,
             after: None,
-            name: crate::control::experience::enabled()
+            name: (crate::control::experience::enabled() || crate::control::undo::enabled())
                 .then(|| crate::control::experience::name(update))
                 .flatten(),
         })

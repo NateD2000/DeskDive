@@ -25,6 +25,7 @@ pub mod report;
 pub mod saved;
 pub mod success;
 pub mod tier;
+pub mod undo;
 pub mod validation;
 mod work;
 
