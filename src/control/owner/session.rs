@@ -486,6 +486,28 @@ impl Owner {
         }
     }
 
+    /// Starts the first request; the others wait until it ends well.
+    pub(super) async fn run_queue(&mut self, mut items: std::collections::VecDeque<String>) {
+        let Some(first) = items.pop_front() else {
+            return;
+        };
+        // A new command empties the queue, so the rest goes back after it.
+        self.command(CommandOrigin::LocalText, first, None).await;
+        if self.command_origin.is_some() {
+            self.queue = items;
+        } else {
+            self.report_error("The queue stopped: a request could not start");
+        }
+    }
+
+    pub(super) fn drop_queue(&mut self) {
+        let left = std::mem::take(&mut self.queue).len();
+        if left > 0 {
+            let say = format!("The queue stopped. Not started: {left}.");
+            let _ = self.events.send(SessionEvent::Text(say));
+        }
+    }
+
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
         let turn = self.turn.take();
@@ -545,6 +567,13 @@ impl Owner {
         }
         let had_command = self.command_origin.take().is_some();
         let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
+        // Most apps can't prove that a click worked, so unverified may go on.
+        if !matches!(
+            outcome,
+            CommandOutcome::Completed | CommandOutcome::AppliedUnverified
+        ) {
+            self.drop_queue();
+        }
         let steps = std::mem::take(&mut self.experience_steps);
         if let Some(command) = self.experience_command.take()
             && outcome == CommandOutcome::Completed

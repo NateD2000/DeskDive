@@ -683,6 +683,7 @@ impl Owner {
             }
             return;
         }
+        self.drop_queue();
         crate::audit::record(
             "command",
             serde_json::json!({"session": self.status.session_id, "from": format!("{origin:?}"),

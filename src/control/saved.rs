@@ -145,6 +145,36 @@ pub(crate) fn expand(text: &str) -> Option<String> {
     asked(text, &load(&file).ok()?)
 }
 
+/// The requests in "queue: open mail; run backup" (B10). None when `text` is
+/// an ordinary request, or the switch is off.
+pub(crate) fn queue(text: &str) -> Option<Vec<String>> {
+    FILE.lock().unwrap().as_ref()?;
+    let items = split(text)?;
+    Some(
+        items
+            .into_iter()
+            .map(|item| expand(&item).unwrap_or(item))
+            .collect(),
+    )
+}
+
+fn split(text: &str) -> Option<Vec<String>> {
+    let text = text.trim();
+    let word = text.get(..5)?;
+    let rest = text.get(5..)?;
+    if !word.eq_ignore_ascii_case("queue") || !rest.starts_with([':', ',', ' ']) {
+        return None;
+    }
+    let rest = rest.trim_start_matches([':', ',', ' ']);
+    let items: Vec<String> = rest
+        .split(';')
+        .map(str::trim)
+        .filter(|item| item.chars().any(char::is_alphanumeric))
+        .map(str::to_owned)
+        .collect();
+    (items.len() > 1).then_some(items)
+}
+
 /// The first task whose time has come today and that has not started yet.
 fn due(tasks: &Tasks, now: &Now) -> Option<String> {
     let ready = |task: &Task| {
@@ -307,6 +337,22 @@ mod tests {
             assert!(save(&file, name, request, when).is_err(), "{request:?}");
         }
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_queue_needs_its_word_and_two_requests() {
+        let items = split("Queue: open mail; run backup;").unwrap();
+        assert_eq!(items, ["open mail", "run backup"]);
+        assert_eq!(split("queue a; b; c").unwrap().len(), 3);
+        for other in [
+            "queue",
+            "queue: open mail",
+            "queued; b",
+            "open a; b",
+            "ünï; b",
+        ] {
+            assert_eq!(split(other), None, "{other:?}");
+        }
     }
 
     #[test]
