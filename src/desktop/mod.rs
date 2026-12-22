@@ -403,6 +403,17 @@ pub enum DesktopError {
     Backend(String),
 }
 
+/// Fork: apps that are blacked out of every screen image from now on.
+pub fn hide_private_apps(apps: &[String]) -> Result<(), &'static str> {
+    #[cfg(target_os = "windows")]
+    win32::privacy::hide(apps);
+    #[cfg(not(target_os = "windows"))]
+    if !apps.is_empty() {
+        return Err("control.private_apps works on Windows only");
+    }
+    Ok(())
+}
+
 /// Fork: the program behind a focused window, when the platform can tell.
 pub fn window_process(window: &WindowInfo) -> Option<String> {
     #[cfg(target_os = "windows")]

@@ -136,6 +136,23 @@ the model only says it could not do something, the next request still starts.
 Tasks are kept in `tasks.json`
 beside this file. `deskdive task list` and `task delete` manage them.
 
+## Private apps (fork, off by default, Windows only)
+
+`private_apps = ["Chase", "1Password", "olk"]` under `[control]` blacks these apps
+out of every screen image as it is taken, before a model, a phone or a saved frame
+gets it. A name matches a program (`olk`) or words in a window title (`Chase` in a
+browser tab, which hides that whole browser window). The names of the buttons in a
+private window are not sent either, and Teach skips what you do there. If the
+windows can't be listed, there is no image at all.
+
+It hides too much rather than too little: a window that could be see-through does
+not uncover a private one behind it, so a Terminal in front of a private window is
+black as well. Minimize private apps to avoid that. It does not cover notifications, taskbar
+previews, the fraction of a second in which a window closes or a page still has its
+old title, the window title itself, or screen recordings, which stay on this
+computer. DeskDive can't work in an app it can't see. Restart DeskDive after a
+change.
+
 ## Undo (fork, off by default)
 
 With `undo_steps = true` under `[control]`, type `undo` or `undo last 3` in the bar.

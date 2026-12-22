@@ -257,6 +257,9 @@ pub struct ControlSettings {
     pub claude_handoff: bool,
     /// Fork: "undo last 3" in the bar.
     pub undo_steps: bool,
+    /// Fork: programs or words in a window title that are blacked out of every
+    /// screen image. Windows only.
+    pub private_apps: Vec<String>,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -298,6 +301,7 @@ impl Default for ControlSettings {
             task_reports: false,
             claude_handoff: false,
             undo_steps: false,
+            private_apps: Vec::new(),
             network_allowlist: Vec::new(),
             escalate_model: None,
         }

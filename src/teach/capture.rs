@@ -399,6 +399,9 @@ fn follow(
     for raw in rx {
         let ms = raw.at.duration_since(started).as_millis() as u64;
         let window = raw.window as HWND;
+        if win32::privacy::is_private(window) {
+            continue;
+        }
         match raw.what {
             What::Down(button, x, y) => {
                 let field = reader.at(x, y);

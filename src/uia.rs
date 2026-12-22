@@ -61,6 +61,9 @@ fn normalize(r: Rect, screen: Rect) -> Option<(f32, f32)> {
 
 #[cfg(windows)]
 pub fn foreground_controls(screen: Rect) -> Vec<Control> {
+    if crate::desktop::win32::privacy::foreground_is_private() {
+        return Vec::new();
+    }
     windows_impl::controls(screen).unwrap_or_default()
 }
 
