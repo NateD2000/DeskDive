@@ -139,8 +139,13 @@ impl Dib {
         )
     }
 
+    /// The screen without the apps the user marked private.
     pub(crate) fn capture(bounds: Rect) -> io::Result<RgbaImage> {
         let _pixels = PhysicalPixels::enter()?;
+        super::privacy::capture(bounds, || Self::capture_all(bounds))
+    }
+
+    fn capture_all(bounds: Rect) -> io::Result<RgbaImage> {
         let dib = Self::new(bounds.width, bounds.height)?;
         let mut data = unsafe {
             if BitBlt(

@@ -4,6 +4,7 @@ mod focus;
 pub(crate) mod gdi;
 mod input;
 mod launcher;
+pub(crate) mod privacy;
 
 use std::{
     io,

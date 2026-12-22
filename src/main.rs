@@ -108,6 +108,7 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
         deskdive::config::legacy::normalize_v03(&cli_routes(cli)?)?
     };
     deskdive::net_allow::enable(&config.control.network_allowlist);
+    deskdive::desktop::hide_private_apps(&config.control.private_apps)?;
     if text_only || matches!(cli.command, Some(Command::Bench { .. })) {
         config.routing.speech = deskdive::config::RoleRoute::Named("disabled".into());
     }
@@ -117,7 +118,9 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
 fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
     if let Some(file) = &cli.config {
         let abs = std::path::absolute(file)?;
-        return Ok((abs.clone(), AppConfig::from_file(&abs)?));
+        let app = AppConfig::from_file(&abs)?;
+        deskdive::desktop::hide_private_apps(&app.control.private_apps)?;
+        return Ok((abs, app));
     }
     let path = default_toml_path()?;
     let app = if path.exists() {
@@ -125,6 +128,7 @@ fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
     } else {
         AppConfig::default()
     };
+    deskdive::desktop::hide_private_apps(&app.control.private_apps)?;
     Ok((path, app))
 }
 
