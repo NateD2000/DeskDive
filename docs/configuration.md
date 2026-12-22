@@ -136,6 +136,16 @@ the model only says it could not do something, the next request still starts.
 Tasks are kept in `tasks.json`
 beside this file. `deskdive task list` and `task delete` manage them.
 
+## Task reports (fork, off by default)
+
+With `task_reports = true` under `[control]`, DeskDive adds one line per request
+to `reports.jsonl` beside this file: the request, how it ended, how long it took,
+and how many steps failed or needed a Confirm. `deskdive report` sums up the week
+since Monday (or `--days 30`): where requests struggled, and which ones you ask
+for most, as candidates for `deskdive task save`. Requests that look like they
+hold a password are saved as `(hidden)`. Nothing is sent anywhere, and lines
+older than 90 days are dropped.
+
 ## Phone approval (fork, off by default)
 
 Approve some reviews from your phone while away from the desk. See

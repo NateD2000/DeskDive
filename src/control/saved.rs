@@ -203,7 +203,7 @@ pub fn take(file: &Path, now: &Now) -> Result<Option<(String, String)>, String> 
 }
 
 #[cfg(windows)]
-fn now() -> Now {
+pub(super) fn now() -> Now {
     // SAFETY: The call only fills in the struct.
     let t = unsafe {
         let mut t = std::mem::zeroed();

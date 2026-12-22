@@ -251,6 +251,8 @@ pub struct ControlSettings {
     /// Fork: requests saved in tasks.json, started by "run <name>" in the bar
     /// or at a set time while DeskDive is open. See deskdive task.
     pub saved_tasks: bool,
+    /// Fork: keep one line per request in reports.jsonl for deskdive report.
+    pub task_reports: bool,
     /// Fork: hosts DeskDive itself may connect to, e.g. "api.anthropic.com".
     /// Exact names, no wildcards. Empty means no limit. Loopback always works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -289,6 +291,7 @@ impl Default for ControlSettings {
             success_checks: false,
             experience_memory: false,
             saved_tasks: false,
+            task_reports: false,
             network_allowlist: Vec::new(),
             escalate_model: None,
         }

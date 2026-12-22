@@ -511,6 +511,10 @@ impl Owner {
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
         let turn = self.turn.take();
+        let numbers = turn.as_ref().map(|turn| {
+            let seconds = turn.started.elapsed().as_secs();
+            (seconds, crate::control::report::count(&turn.steps))
+        });
         self.dry_run_steps.clear();
         self.active_step = None;
         let delta = self.usage_delta();
@@ -567,6 +571,11 @@ impl Owner {
         }
         let had_command = self.command_origin.take().is_some();
         let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
+        if let Some(request) = self.report_command.take()
+            && let Some((seconds, counts)) = numbers
+        {
+            crate::control::report::save(&request, outcome, seconds, counts);
+        }
         // Most apps can't prove that a click worked, so unverified may go on.
         if !matches!(
             outcome,

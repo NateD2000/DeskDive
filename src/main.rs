@@ -293,6 +293,7 @@ async fn launch(
             .experience_memory
             .then(|| root.join("experience.jsonl")),
     );
+    deskdive::control::report::enable(app.control.task_reports.then(|| root.join("reports.jsonl")));
     deskdive::control::saved::enable(app.control.saved_tasks.then(|| root.join("tasks.json")));
     // Recipes end with a check, and it only looks.
     deskdive::control::success::enable(app.control.success_checks || app.teach.enabled);
@@ -958,6 +959,17 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         } else {
             result
         }?);
+    }
+    if let Some(Command::Report { days }) = &cli.command {
+        use deskdive::control::report;
+        let (_, app) = management_app_config(&cli)?;
+        let root = default_config_dir().ok_or("Home directory unavailable")?;
+        let all = report::read(&root.join("reports.jsonl"));
+        print!("{}", report::summary(&all, report::since(*days)));
+        if !app.control.task_reports {
+            println!("Reports are off. Set task_reports = true under [control] to keep them.");
+        }
+        return Ok(());
     }
     if let Some(Command::Task(action)) = &cli.command {
         let (_, app) = management_app_config(&cli)?;
