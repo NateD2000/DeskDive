@@ -6,8 +6,8 @@ use std::{fs, sync::Arc, time::Duration};
 
 use deskdive::{
     control::*,
-    models::Verdict,
-    overlay::{PillState, ReviewAction},
+    models::{BrainInput, Verdict},
+    overlay::{OverlayEvent, PillState, ReviewAction},
 };
 use support::*;
 
@@ -38,6 +38,7 @@ async fn a_move_waits_for_confirm_and_a_bad_path_changes_nothing() {
         std::env::set_var("HOME", &home);
     }
     files::enable(true);
+    undo::enable(true);
     let (from, to) = (home.join("a.txt"), home.join("b.txt"));
     fs::write(&from, "a").unwrap();
     let io = Arc::new(Harness::default());
@@ -110,4 +111,29 @@ async fn a_move_waits_for_confirm_and_a_bad_path_changes_nothing() {
         "a refusal must go back to the model: {refused:?}"
     );
     assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+
+    // O3: the refused steps above are not in the list, only what was done.
+    let status = control.status().await.unwrap();
+    let typed = Update::Ready(Action::Text("hello".into()));
+    control.submit(envelope(&status), typed).await.unwrap();
+    control.begin_edit().await.unwrap();
+    io.hud
+        .push(OverlayEvent::SubmitCommand("undo last 3".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !from.exists() || home.join("New").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !io
+            .brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| matches!(input, BrainInput::Text(text) if text.contains("1. type: hello")))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!to.exists());
 }

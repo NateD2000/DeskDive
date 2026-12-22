@@ -172,7 +172,7 @@ impl FileStep {
 /// slip in after the check. CopyFile also keeps the "downloaded from the
 /// internet" mark that a plain read and write would lose.
 #[cfg(windows)]
-fn transfer(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
+pub(super) fn transfer(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{CopyFileW, MOVEFILE_COPY_ALLOWED, MoveFileExW};
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
@@ -191,7 +191,7 @@ fn transfer(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn transfer(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
+pub(super) fn transfer(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
     // Linking fails when the destination exists, unlike rename.
     if moving {
         fs::hard_link(from, to)?;

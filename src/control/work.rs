@@ -588,7 +588,9 @@ impl Work {
                         Err(reason) => return Ok(ResultMsg::Failed(reason)),
                     };
                     let reason = step.done().to_owned();
-                    let run = tokio::task::spawn_blocking(move || step.run());
+                    let run = tokio::task::spawn_blocking(move || {
+                        step.run().map(|()| undo::file_done(step))
+                    });
                     return Ok(match run.await.map_err(std::io::Error::other).flatten() {
                         // The file system already said so; no model check needed.
                         Ok(()) => ResultMsg::Verified(Evidence {

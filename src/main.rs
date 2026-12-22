@@ -288,6 +288,7 @@ async fn launch(
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
     deskdive::control::files::enable(app.control.direct_files);
     deskdive::control::plan::enable(app.control.plan_preview);
+    deskdive::control::undo::enable(app.control.undo_steps);
     deskdive::control::experience::enable(
         app.control
             .experience_memory

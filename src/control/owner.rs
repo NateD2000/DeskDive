@@ -714,7 +714,16 @@ impl Owner {
                             }
                             Some(Err(error)) => self.report_error(error),
                             None => {
-                                if let Some(items) = super::saved::queue(&text) {
+                                if let Some(undone) = super::undo::act(&text) {
+                                    if let Some(say) = undone.say {
+                                        let _ = self.events.send(SessionEvent::Text(say));
+                                        let state = SessionEvent::State(self.status.state);
+                                        let _ = self.events.send(state);
+                                    }
+                                    if let Some(request) = undone.request {
+                                        self.command(CommandOrigin::LocalText, request, None).await;
+                                    }
+                                } else if let Some(items) = super::saved::queue(&text) {
                                     self.run_queue(items.into()).await;
                                 } else {
                                     let text = super::saved::expand(&text).unwrap_or(text);

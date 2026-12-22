@@ -136,6 +136,16 @@ the model only says it could not do something, the next request still starts.
 Tasks are kept in `tasks.json`
 beside this file. `deskdive task list` and `task delete` manage them.
 
+## Undo (fork, off by default)
+
+With `undo_steps = true` under `[control]`, type `undo` or `undo last 3` in the bar.
+DeskDive reverses its own file actions directly: it moves a file back if its old
+place is free, removes a copy if the copy and the original are both unchanged, and
+removes a folder it made if it is empty. Typing and clicks go to the model as a
+request to use the app's own undo, with the usual Confirms. Sent messages, closed
+windows and anything the app can't undo stay as they are. It remembers the last 20
+steps until DeskDive closes.
+
 ## Claude Code handoff (fork, off by default)
 
 With `claude_handoff = true` under `[control]`, DeskDive can write a task down for
